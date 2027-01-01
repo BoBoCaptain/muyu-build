@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26-intel]
+        runner: [macos-26]
         variant: [stock, d02]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
@@ -21,8 +21,6 @@ jobs:
           fetch-depth: 1
           show-progress: false
       - name: Full build and seal
-        env:
-          CORE_PAIR: muyu
         run: bash scripts/build.sh "${{ matrix.variant }}"
       - name: Publish only encrypted kernel
         if: success()

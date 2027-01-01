@@ -146,6 +146,9 @@ def build(work,env,variant):
         env['MUYU_TOUCH_PANEL']='tm'
         step('board','python3 -I -B "'+str(ROOT/'scripts/board.py')+'" board.toml',board)
         step('contract-adjusted','python3 scripts/check-core-contract.py --core ../UniXNU --defconfig muyu-macos_defconfig',board)
+        patch=ROOT/'scripts/04-gpu-empty.patch'
+        check(digest(patch)=='ac7f7680136ea894c139b8772d982c0038c2278693a3aae829c2c3b962df09c5')
+        step('gpu-empty',f'git apply --check "{patch}" && git apply "{patch}"',board)
         step('touch-test','xcrun clang -std=c11 -O2 NvtTouchCore.c Test/touch-core.c -o ../../touch-test && ../../touch-test',board/'drivers/NativeNovatekTouch')
     if core_ok:
         run('references',274,276,core)

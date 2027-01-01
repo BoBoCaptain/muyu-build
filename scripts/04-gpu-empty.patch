@@ -1,0 +1,32 @@
+diff --git a/scripts/prepare-uke-gmu.py b/scripts/prepare-uke-gmu.py
+--- a/scripts/prepare-uke-gmu.py
++++ b/scripts/prepare-uke-gmu.py
+@@ -476,6 +476,11 @@
+ 
+ 
+ def verify_firmware(data):
++    if FIRMWARE.exists() or FIRMWARE.is_symlink():
++        raise SystemExit("GPU source-only build requires an absent firmware directory")
++    for item in (data["chip"], data["board"]):
++        if item["model"] != "Adreno735" or int(item["chip_id"], 16) != 0x43030b00:
++            raise SystemExit("Unexpected GPU")
+     checked = {}
+     for role in ('sqe', 'gmu', 'zap'):
+         pin = data['firmware'][role]
+diff --git a/scripts/build-native-adreno-kits.py b/scripts/build-native-adreno-kits.py
+--- a/scripts/build-native-adreno-kits.py
++++ b/scripts/build-native-adreno-kits.py
+@@ -77,7 +77,12 @@
+ slot_asm = []
+ present = 0
+ for label, role, sentinel in embedded:
+-    pin = firmware[role]
++    if local.exists() or local.is_symlink():
++        raise SystemExit("Refusing nonempty GPU inputs on cloud runner")
++    pin = dict(firmware[role])
++    if role == "sqe":
++        # Keep the next aligned label in place while reserving room before the size field.
++        pin["bytes"] = ((pin["bytes"] + 8 + 4095) // 4096) * 4096 - 8
+     path = local / pin['name']
+     if path.is_file():
+         blob = path.read_bytes()
