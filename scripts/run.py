@@ -82,6 +82,7 @@ test "$(git -C {directory} rev-parse HEAD)" = "{rev}"
 
 # Edits apply after the board patches. Exact source hashes guard every range.
 OFFLINE_FILES = {
+    "MinimalAppleSEPRegistry.c": "027b1747693d22f20d3ee58215d3acb01ea26417fabecbcbc8c1f736d6d6d5ce",
     "NativeLegacyDisplay.cpp": "bd1769f4a45930dbf6b537d8277f208d61502a799f8a264c2a40ade410511eee",
     "NativeAdrenoPublish.cpp": "4489acc64451611e5791e5bdeb7de336c4cf1c5680c9228744bdefc5d014c3e9",
     "UkeDpu9Sysctl.c": "bf045f95b36981faa8267b88e8ad0af60fe0fb959b8e902c8a21c21e71a7cefc",
@@ -94,8 +95,9 @@ OFFLINE_FILES = {
     "build-macos27-legacy-display.py": "f1aa86dfa982742efe35958f51cc590a5306d25399a3f742d4494523ddc9483b"
 }
 def offline(board):
-    drivers={'NativeAdrenoPublish.cpp':'drivers/Adreno740','NativeLegacyDisplay.cpp':'drivers/GopFramebuffer'}
+    drivers={'MinimalAppleSEPRegistry.c':'package/minimal-applesep','NativeAdrenoPublish.cpp':'drivers/Adreno740','NativeLegacyDisplay.cpp':'drivers/GopFramebuffer'}
     changes={
+        'MinimalAppleSEPRegistry.c':[],
         'NativeAdrenoPublish.cpp':[(1223,1223),(1237,1238),(1248,1265)],
         'NativeLegacyDisplay.cpp':[(395,397)],
         'UkeDpu9Sysctl.c':[(39,61),(244,346),(348,490)],
@@ -126,6 +128,10 @@ def offline(board):
             rows=[x.replace('if (&native_ufs_dpu_state || &native_legacy_direct)','if (&native_legacy_direct)').replace('smmu=%x flips=', 'flips=') if 'native_ufs_dpu_state' not in x or 'if (&native_ufs_dpu_state' in x else '' for x in rows]
             rows[2161]=rows[2161].split(' bt(st=')[0]+'\\n",\n'
             rows[2167]=rows[2167].rstrip()[:-1]+');\n'
+        if name=='MinimalAppleSEPRegistry.c':
+            # Static build without a bridge. Keep the upstream unsupported results.
+            check(src.count('__attribute__((weak))')==3)
+            rows=[x.replace('__attribute__((weak)) ', '') for x in rows]
         if name=='NativeAdrenoPublish.cpp':
             # No shared mapping lock. Treat any unexpected scanout as busy.
             rows[1247]='    (void)offset; (void)bytes;\n    return active[0].first ? active[0].first : ~uint64_t(0);\n'
@@ -166,7 +172,48 @@ def missing_symbols(lines):
                 break
     return sorted(found)
 
+def chained_imports(raw):
+    # Diagnostic only: never change the image, its fixups or prelink validation.
+    import struct
+    u=struct.unpack_from
+    magic,_,_,_,count,size=u('<6I',raw)
+    check(magic==0xfeedfacf and 32+size<=len(raw))
+    at=32
+    for _ in range(count):
+        cmd,length=u('<II',raw,at)
+        check(length>=8 and at+length<=32+size)
+        if cmd==0x80000034:
+            check(length>=16)
+            start,n=u('<II',raw,at+8)
+            check(n>=28 and start+n<=len(raw))
+            ver,_,table,pool,total,fmt,compression=u('<7I',raw,start)
+            if not total:return []
+            check(ver==compression==0 and fmt in (1,2,3))
+            stride=(0,4,8,16)[fmt]
+            check(28<=table and table+stride*total<=pool<n)
+            imports=[]
+            for i in range(total):
+                word=u('<Q' if fmt==3 else '<I',raw,start+table+i*stride)[0]
+                pos=start+pool+(word>>(32 if fmt==3 else 9))
+                end=raw.index(b'\0',pos,start+n)
+                name=raw[pos:end].decode('ascii')
+                check(re.fullmatch(r'[a-zA-Z_.$][a-zA-Z0-9_.$]*',name))
+                imports.append(name)
+            return imports
+        at+=length
+    raise ValueError('no chained fixups command')
+
 def link_report(out):
+    native=out/'kernel/native.macho'
+    if native.is_file():
+        try:
+            imports=chained_imports(native.read_bytes())
+            print('LD-REPORT chained imports',len(imports),flush=True)
+            for name in imports:
+                print('LD-IMPORT '+clean(name),flush=True)
+        except Exception:
+            print('LD-REPORT chained imports UNKNOWN',flush=True)
+
     logs=sorted(out.rglob('kernel.log')) or sorted(out.parent.parent.rglob('kernel.log'))
     logs+=sorted(out.rglob('prelink.log'))
     if not logs:
