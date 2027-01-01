@@ -19,21 +19,24 @@ def check(ok):
 def quiet(cmd, **kwargs):
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, **kwargs)
 
-def seal(work, age, recipient, output):
+def seal(work, age, recipient, output, bundle=None):
     check(not output.exists() and not output.is_symlink())
     check(not recipient.is_symlink() and digest(recipient) == RECIPIENT)
-    kernel = work / 'kernel.macho'
-    check(kernel.is_file() and not kernel.is_symlink() and kernel.stat().st_size > 0)
-    manifest = work / 'SHA256SUMS'
-    with manifest.open('xb') as f:
-        f.write((digest(kernel) + '  kernel.macho\n').encode('ascii'))
-    bundle = work / 'bundle.tar'
-    with tarfile.open(bundle, 'x') as archive:
-        for item in (kernel, manifest):
-            info = tarfile.TarInfo(item.name)
-            info.size = item.stat().st_size
-            with item.open('rb') as f:
-                archive.addfile(info, f)
+    if bundle is not None:
+        check(bundle==work/'bundle.tar' and bundle.is_file() and not bundle.is_symlink())
+    else:
+        kernel = work / 'kernel.macho'
+        check(kernel.is_file() and not kernel.is_symlink() and kernel.stat().st_size > 0)
+        manifest = work / 'SHA256SUMS'
+        with manifest.open('xb') as f:
+            f.write((digest(kernel) + '  kernel.macho\n').encode('ascii'))
+        bundle = work / 'bundle.tar'
+        with tarfile.open(bundle, 'x') as archive:
+            for item in (kernel, manifest):
+                info = tarfile.TarInfo(item.name)
+                info.size = item.stat().st_size
+                with item.open('rb') as f:
+                    archive.addfile(info, f)
     tmp = work / 'sealed.tmp'
     check(not tmp.exists() and not tmp.is_symlink())
     quiet([age, '-R', recipient, '-o', tmp, bundle])
@@ -206,6 +209,11 @@ def build(work,env,variant):
             if variant=='d02':
                 print('BEGIN storage',flush=True)
                 integrate(core,board)
+                import importlib.util
+                module=importlib.util.spec_from_file_location('assembly',ROOT/'scripts/assembly.py')
+                assembly=importlib.util.module_from_spec(module)
+                module.loader.exec_module(assembly)
+                assembly.instrument(core)
                 print('END storage exit=0',flush=True)
                 env['MUYU_TOUCH_PANEL']='tm'
                 step('board','python3 -I -B "'+str(ROOT/'scripts/board.py')+'" board.toml',board)
@@ -237,6 +245,13 @@ def build(work,env,variant):
     check(magic==0xfeedfacf and cpu==0x0100000c)
     if not linux:
         check(step('architecture','xcrun lipo -info kernel.macho',kernel.parent))
+    if variant=='d02':
+        print('BEGIN assembly',flush=True)
+        bundle=assembly.pack(kernel.parent.parent,work,dict(device=DEVICE,core=CORE,
+            build=os.environ['GITHUB_SHA'],run=os.environ['GITHUB_RUN_ID'],
+            attempt=os.environ['GITHUB_RUN_ATTEMPT'],cpu=os.uname().machine))
+        print('END assembly exit=0',flush=True)
+        return bundle
     shutil.copyfile(kernel,work/'kernel.macho')
 
 def main():
@@ -258,10 +273,10 @@ def main():
         age.chmod(0o700)
         env = {k:os.environ[k] for k in ('PATH','HOME','LANG','TMPDIR','DEVELOPER_DIR') if k in os.environ}
         print('END age-verification exit=0',flush=True)
-        build(work,env,sys.argv[1])
+        bundle=build(work,env,sys.argv[1])
         print('BEGIN encrypt',flush=True)
         try:
-            seal(work,age,ROOT/'recipient.txt',ROOT/'sealed/kernel.tar.age')
+            seal(work,age,ROOT/'recipient.txt',ROOT/'sealed/kernel.tar.age',bundle)
         except Exception:
             print('END encrypt exit=1')
             raise

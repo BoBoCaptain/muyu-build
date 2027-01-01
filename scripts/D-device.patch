@@ -118,16 +118,34 @@ diff --git a/package/SourceRootPolicies.cpp b/package/SourceRootPolicies.cpp
 diff --git a/package/SourceRootBinding.cpp b/package/SourceRootBinding.cpp
 --- a/package/SourceRootBinding.cpp
 +++ b/package/SourceRootBinding.cpp
-@@ -16,3 +16,3 @@
+@@ -7,2 +7,3 @@
+ #include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
+ #include <IOKit/IOBSD.h>
+@@ -16,3 +17,4 @@
  extern "C" {
 -int native_ufs_block_authenticates(IOService *provider, const char *uuid, uint8_t *digest);
++bool d02_main_media(IOService *);
 +int d02_authenticates(IOService *provider, const char *uuid, uint8_t *digest);
  int native_verified_block_root_authorized(dev_t device);
-@@ -52,3 +52,3 @@
+@@ -41,3 +43,3 @@
+     if (!iterator) return 0;
+-    bool authenticated = false;
++    bool authenticated = false, primary = false;
+     unsigned matches = 0;
+@@ -52,5 +54,6 @@
          for (IOService *provider = media; provider && depth < 64; provider = provider->getProvider(), ++depth) {
 -            const int ufs = native_ufs_block_authenticates(provider, uuid->getCStringNoCopy(), manifestDigest);
 +            const int ufs = d02_authenticates(provider, uuid->getCStringNoCopy(), manifestDigest);
              if (ufs >= 0) {
+                 authenticated = ufs == 1;
++                primary = authenticated && d02_main_media(provider);
+                 break;
+@@ -64,2 +67,4 @@
+     }
++    static unsigned logged;
++    if (primary && !__atomic_exchange_n(&logged,1U,__ATOMIC_RELAXED)) IOLog("D02 root verified Main BSD media OK\n");
+     return 1;
 diff --git a/package/D02Seed.cpp b/package/D02Seed.cpp
 new file mode 100644
 --- /dev/null
@@ -267,7 +285,7 @@ diff --git a/package/D02Root.cpp b/package/D02Root.cpp
 new file mode 100644
 --- /dev/null
 +++ b/package/D02Root.cpp
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,311 @@
 +// SPDX-License-Identifier: MIT
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IODeviceTreeSupport.h>
@@ -298,7 +316,7 @@ new file mode 100644
 +#include <libkern/c++/OSNumber.h>
 +#include <libkern/c++/OSIterator.h>
 +#include <IOKit/IOBSD.h>
-+#include "D02Read.h"
++#include "D02Board.h"
 +namespace {
 +static B *allocate(Q size){return static_cast<B*>(IOMallocZero(size));}
 +static bool hash(const B *p,Q n,B *out){return vr_xnu_crypto.sha256(p,n,out)!=0;}
@@ -400,15 +418,15 @@ new file mode 100644
 +    }
 +    const B *bind;
 +    bool setup(){
-+        Q n=0;
-+        auto *packet=ownerObject("D02Binding",544+P,544+P,n);
-+        if(!packet)return false;
-+        bind=packet+544;
-+        vr_view policy{};
-+        if(vr_open_header(packet,544,verified_root_key,33,&vr_xnu_crypto,&policy)!=VR_OK ||
-+           policy.generation!=33 || policy.image_bytes!=P || policy.block_count!=1 ||
-+           !matchHash(bind,P,policy.image_sha256) || memcmp(bind,"D02BIND2",8))return false;
-+        for(U i=264;i<P;i++)if(bind[i])return false;
++        auto *entry=IORegistryEntry::fromPath("/chosen",gIODTPlane);
++        if(!entry)return false;
++        auto *cfg=OSDynamicCast(OSData,entry->getProperty("d02-local"));
++        B *copy=copyToSeal(528);
++        if(copy && cfg && cfg->getLength()==528)memcpy(copy,cfg->getBytesNoCopy(),528);
++        else copy=nullptr;
++        entry->release();
++        if(!copy || !seal(copy,528) || memcmp(copy,"D02RO105",8))return false;
++        bind=copy;
 +        if(!configure(bind+136,128))return false;
 +        auto *m=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(!m)return false;
 +        auto *a=OSDynamicCast(OSData,m->getProperty("d02-ram-overlay"));
@@ -455,8 +473,8 @@ new file mode 100644
 +        if(verified_root_policy_count!=3)return false;
 +        Q n=0;
 +        const B *volumeHash=bind+8,*bitHash=bind+40,*tableHash=bind+72;
-+        auto *local=ownerObject("D02Volumes",111,111,n);
-+        if(!local || !matchHash(local,n,volumeHash) || local[36] || local[73] || local[110])return false;
++        auto *local=bind+416;
++        if(!matchHash(local,111,volumeHash) || local[36] || local[73] || local[110])return false;
 +        volumes=reinterpret_cast<const char *>(local);
 +        bits=ownerObject("D02WriteMap",bitBytes,bitBytes,n);
 +        if(!bits || !matchHash(bits,n,bitHash))return false;
@@ -468,6 +486,9 @@ new file mode 100644
 +           v.image_bytes!=n || v.block_count!=10 || !matchHash(body,n,v.image_sha256) ||
 +           memcmp(body,"V31DISK1",8) || memcmp(body+8,geometry,sizeof(geometry)) || memcmp(body+56,v.volume_uuid,16))return false;
 +        if(memcmp(body+256+88,tableHash,32))return false;
++        D02Port p{};
++        if(!startPort(storage,p,bind)){IOLog("D02 UFS takeover failed\n");return false;}
++        IOLog("D02 UFS READ10 bound=9\n");
 +        B *tmp=allocate(131072);if(!tmp)return false;
 +        const unsigned start[]={256,1344,1888,800};
 +        for(U j=0;j<4;j++){
@@ -490,7 +511,7 @@ new file mode 100644
 +class D02Root : public IOBlockStorageDevice {
 +    OSDeclareDefaultStructors(D02Root)
 +    U idx=3;
-+    bool online=false;
++    bool online=false,seen=false;
 +    char label[12]{};
 +public:
 +    void setIndex(U i){idx=i;strlcpy(label,i==0?"Main":i==1?"SystemOS":"App",sizeof(label));}
@@ -535,12 +556,17 @@ new file mode 100644
 +        disk.client=nullptr;
 +        if(!disk.intact() || (rc==Good && done!=n*512)){disk.shadow.dead=true;rc=Bad;}
 +        IOLockUnlock(disk.lock);
++        if(rc==Good && b->getDirection()==kIODirectionIn && !__atomic_exchange_n(&seen,true,__ATOMIC_RELAXED))
++            IOLog("D02 disk %u from UFS first read OK\n",idx);
 +        if(rc==Bad)panic("D02 root verification or RAM guard failed");
 +        IOReturn code=rc==Good?kIOReturnSuccess:rc==Full?kIOReturnNoSpace:rc==Protected?kIOReturnNotWritable:kIOReturnIOError;
 +        c->action(c->target,c->parameter,code,done);return kIOReturnSuccess;
 +    }
 +};
 +OSDefineMetaClassAndStructors(D02Root,IOBlockStorageDevice)
++extern "C" bool d02_main_media(IOService *p){
++    auto *d=OSDynamicCast(D02Root,p);return d && d->mainDisk();
++}
 +extern "C" int d02_authenticates(IOService *p,const char *s,B *out){
 +    D02Root *d=OSDynamicCast(D02Root,p);return d?d->matches(s,out):-1;
 +}
@@ -556,6 +582,7 @@ new file mode 100644
 +    if(disk.armed || !disk.setup())return false;
 +    IOLog("D02 COW R2 usable=393216 guards=8\n");
 +    if(!disk.prepare())return false;
++    IOLog("D02 7205 signed layout + tables + Preboot OK\n");
 +    native_ram_block_bytes=lengths[0];
 +    native_ram_block_ready=1;
 +    D02Root *roots[3]{};
@@ -733,4 +760,248 @@ new file mode 100644
 +extern "C" {
 +extern NativeVerifiedBlockPolicy verified_root_policies[16];
 +extern uint64_t verified_root_policy_count;
++}
+diff --git a/package/D02Board.h b/package/D02Board.h
+new file mode 100644
+--- /dev/null
++++ b/package/D02Board.h
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <kern/task.h>
++#include "D02Port.h"
++#include "D02Smmu.h"
++namespace d02 {
++struct StorageHW {
++    volatile U *hc,*smmu;
++    IOBufferMemoryDescriptor *dma;
++    static volatile U *mmio(Q addr,Q len){
++        auto *mem=IODeviceMemory::withRange(addr,len);
++        if(!mem)return nullptr;
++        IOMemoryMap *m=mem->map(kIOMapAnywhere|kIOMapInhibitCache);
++        mem->release();
++        return m ? reinterpret_cast<volatile U*>(m->getVirtualAddress()) : nullptr;
++    }
++    static void fence(){__asm__ volatile("dsb sy":::"memory");}
++    static void publish(void *va,size_t n){
++        for(uintptr_t a=(uintptr_t)va;a<(uintptr_t)va+n;a+=64)
++            __asm__ volatile("dc civac, %0"::"r"(a):"memory");
++        fence();
++    }
++    static void acquire(void *va,size_t n){
++        fence();
++        for(uintptr_t a=(uintptr_t)va;a<(uintptr_t)va+n;a+=64)
++            __asm__ volatile("dc ivac, %0"::"r"(a):"memory");
++        fence();
++    }
++    static Q now(){
++        Q t,h;
++        __asm__ volatile("isb\nmrs %0,cntpct_el0\nmrs %1,cntfrq_el0":"=r"(t),"=r"(h));
++        return (t/h)*1000000+(t%h)*1000000/h;
++    }
++    void delay(){IODelay(10);}
++    void put(U off,U val){fence();hc[off/4]=val;fence();}
++    bool map(D02Port &p){
++        hc=mmio(0x01d84000ULL,0x3000);
++        smmu=mmio(0x15000000ULL,0xd0000);
++        if(!hc || !smmu)return false;
++        dma=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++          IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryPhysicallyContiguous)|IOOptionBits(kIOMemoryMapperNone),12288,4096);
++        if(!dma || dma->prepare()!=kIOReturnSuccess)return false;
++        IOByteCount count=0;
++        auto *v=static_cast<U*>(dma->getBytesNoCopy());
++        Q pa=dma->getPhysicalSegment(0,&count,kIOMemoryMapperNone);
++        if(!v || !pa || (pa&4095) || ((uintptr_t)v&4095) || count<12288)return false;
++        p={hc,v,pa,publish,acquire,now};
++        return true;
++    }
++    bool route(Q pa){
++        auto read=[this](unsigned off){return smmu[off/4];};
++        auto write=[this](unsigned off,U val){smmu[off/4]=val;fence();};
++        const auto plan=planUfsSmmu(0x60,pa,12288,read,true);
++        return !plan.error && !configureUfsSmmu(plan,0x60,read,write);
++    }
++};
++// Like 7205, retain both mappings and the DMA allocation until reboot, even on failure.
++static StorageHW storage{};
++}
+diff --git a/package/D02Port.h b/package/D02Port.h
+new file mode 100644
+--- /dev/null
++++ b/package/D02Port.h
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "D02Read.h"
++namespace d02 {
++// Bring up only the 7205 storage stream. No device command is issued here.
++template<class HW>
++static bool startPort(HW &hw,D02Port &p,const B *config){
++    if(!config || memcmp(config,"D02RO105",8))return false;
++    D02Range windows[9];
++    static_assert(sizeof(windows)==144,"window ABI");
++    memcpy(windows,config+272,sizeof(windows));
++    for(unsigned j=0;j<4;j++)if(windows[j].bytes!=lengths[j])return false;
++    if(!hw.map(p))return false;
++    auto r=[&](U offset){return p.hc[offset/4];};
++    auto wait=[&](U off,U mask,U val){
++        Q start=p.now_us();
++        for(U i=0;i<10000;i++){
++            if((r(off)&mask)==val)return true;
++            if(p.now_us()-start>=100000)break;
++            hw.delay();
++        }
++        return false;
++    };
++    if(!(r(0x34)&1) || (r(0x30)&15)!=15 || r(0x58) || r(0x78) || (r(0x20)&0x71880U))return false;
++    if(!(r(0)&(1U<<24)) && p.iova>0x100000000ULL-12288)return false;
++    memset(p.dma,0,12288);
++    p.publish(p.dma,12288);
++    hw.put(0x24,0);hw.put(0x60,0);
++    if(!wait(0x60,1,0) || r(0x58) || r(0x78) || !hw.route(p.iova))return false;
++    hw.put(0x50,U(p.iova));hw.put(0x54,U(p.iova>>32));
++    if(r(0x50)!=U(p.iova) || r(0x54)!=U(p.iova>>32) || (r(0x20)&0x71880U))return false;
++    hw.put(0x20,r(0x20));hw.put(0x60,1);
++    if(!wait(0x60,1,1) || !wait(0x30,3,3))return false;
++    return d02_ufs_bind(&p,windows,9,word(config+264))==0;
++}
++}
+diff --git a/package/D02Smmu.h b/package/D02Smmu.h
+new file mode 100644
+--- /dev/null
++++ b/package/D02Smmu.h
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Plan before any SMMU write. Interface register facts: ARM SMMUv2.
++struct UfsSmmuPlan {
++  unsigned slot = 0xffffffffU, bank = 0, pages = 0;
++  uint32_t smr = 0, s2cr = 0;
++  bool reuse = false;
++  bool takeover = false;   // the slot held our exact stream on another bank; it is repointed
++  const char *error = nullptr;
++};
++// ARM IHI 0062D.c sections 1.6 and 3.7: VA64=0 still rejects inputs above
++// 32 bits with SCTLR.M=0. With VA64=1 the bypass range is bounded by all
++// three hardware widths, not TCR2.PASize (which only limits translation).
++static unsigned ufsSmmuAddressBits(unsigned code)
++{
++  switch (code) {
++    case 0: return 32; case 1: return 36; case 2: return 40;
++    case 3: return 42; case 4: return 44; case 5: return 48;
++    default: return 0;
++  }
++}
++// One attempt with a given context bank (counted from the top). The caller falls back to lower banks when this one is held by another stream.
++template <class Read>
++static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned bankFromTop,
++                                   bool allowTakeover = false)
++{
++  UfsSmmuPlan p;
++  uint32_t idr0 = read(0x20), idr2 = read(0x28);
++  unsigned count = idr0 & 255;
++  if (!(idr0 & (1U << 30)) || !(idr2 & (1U << 12))) {
++    p.error = "SMMU AArch64 stage 1 unsupported"; return p;
++  }
++  for (unsigned shift = 0; shift <= 8; shift += 4) {
++    unsigned bits = ufsSmmuAddressBits((idr2 >> shift) & 15);
++    if (!bits || !bytes || dma >= (1ULL << bits) || bytes > (1ULL << bits) - dma) {
++      p.error = "DMA exceeds SMMU address width"; return p;
++    }
++  }
++  uint32_t idr1 = read(0x24);
++  unsigned banks = idr1 & 255;
++  p.pages = 1U << (((idr1 >> 28) & 7) + 1);
++  if ((idr1 >> 31) || !count || p.pages > 128 || banks < 2 || banks > 128 ||
++      (p.pages + banks) * 4096 > 0xd0000) {
++    p.error = "unsupported SMMU geometry"; return p;
++  }
++  if (count > 128) count = 128; // Firmware's reliably accessible groups only.
++  if (bankFromTop >= banks - 1) {p.error = "no free context bank"; return p;}
++  p.bank = banks - 1 - bankFromTop;
++  unsigned matches = 0;
++  for (unsigned i = 0; i < count; ++i) {
++    uint32_t smr = read(0x800 + 4 * i);
++    if (!(smr & 0x80000000U)) {
++      if (!p.reuse && !p.takeover) p.slot = i;
++      continue;
++    }
++    uint32_t s2cr = read(0xc00 + 4 * i);
++    uint32_t mask = (smr >> 16) & 0x7fff;
++    bool match = ((smr ^ stream) & 0xffff & ~mask) == 0;
++    bool ourBank = ((s2cr >> 16) & 3) == 0 && (s2cr & 255) == p.bank;
++    if (match) {
++      ++matches;
++      if (matches > 1 || mask || (!ourBank && !allowTakeover)) {
++        p.slot = i; p.smr = smr; p.s2cr = s2cr;
++        p.error = "conflicting UFS stream mapping"; return p;
++      }
++      // Opt-in (native-ufs-smmu-takeover=1): the firmware's UFS driver left exactly our stream, unmasked,
++      // on its own context bank. Repoint that one slot to our bypass bank instead of refusing.
++      if (!ourBank) {p.takeover = true; p.slot = i; p.smr = smr; p.s2cr = s2cr; continue;}
++      p.reuse = true; p.slot = i;
++    } else if (ourBank) {
++      p.slot = i; p.smr = smr; p.s2cr = s2cr;
++      p.error = "reserved context bank already used"; return p;
++    }
++  }
++  uint32_t sctlr = read((p.pages + p.bank) * 4096);
++  if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||
++                                (read(0x1800 + 4 * p.bank) & ~1U)))) {
++    p.error = "reserved context bank not bypass"; return p;
++  }
++  if (p.slot == 0xffffffffU) p.error = "no free stream-match group";
++  return p;
++}
++
++// The UFS stream's context bank: the top bank first. A stream mapping left behind by an earlier run (or by another OS that used the SMMU before a
++// warm reset) can still point another stream at that bank; rather than refuse to boot, the next banks down are tried, each held to the same checks
++// (no other valid stream maps it, translation off). Any other refusal (a conflicting mapping of our own stream, no free group, unsupported geometry)
++// is final and is reported as the first attempt saw it.
++template <class Read>
++static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, bool allowTakeover = false)
++{
++  enum {kBankAttempts = 8};
++  UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, 0, allowTakeover);
++  if (!first.error) return first;
++  // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run that had to fall back.
++  auto retryable = [](const char *e) {
++    return !__builtin_strcmp(e, "reserved context bank already used") || !__builtin_strcmp(e, "reserved context bank not bypass") ||
++           !__builtin_strcmp(e, "conflicting UFS stream mapping");
++  };
++  if (!retryable(first.error)) return first;
++  for (unsigned attempt = 1; attempt < kBankAttempts; ++attempt) {
++    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, attempt, allowTakeover);
++    if (!next.error) return next;
++    if (!retryable(next.error)) break;
++  }
++  return first;
++}
++
++// The caller must first quiesce the UFS queue. The planner refuses other
++// streams sharing this bank and enabled translation; no live context is
++// disabled here. Write callbacks must complete an MMIO barrier before return.
++template <class Read, class Write>
++static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read read, Write write)
++{
++  if (p.error) return p.error;
++  unsigned cb = (p.pages + p.bank) * 4096;
++  if (!p.reuse) write(cb, 0);
++  if (read(cb) != 0) return "SMMU bypass disable readback";
++  // Set VA64 before exposing a newly allocated stream. Repair an exclusive
++  // existing 32-bit bypass too; do not silently reuse the faulty state.
++  if (read(0x1800 + 4 * p.bank) != 1) write(0x1800 + 4 * p.bank, 1);
++  if (!p.reuse) write(0x1000 + 4 * p.bank, 0x10000);
++  if (read(0x1800 + 4 * p.bank) != 1 || read(0x1000 + 4 * p.bank) != 0x10000 || read(cb) != 0)
++    return "SMMU VA64 bypass readback";
++  if (!p.reuse) {
++    write(0xc00 + 4 * p.slot, p.bank);
++    if (read(0xc00 + 4 * p.slot) != p.bank) return "SMMU stream context readback";
++    write(0x800 + 4 * p.slot, 0x80000000U | stream);
++  }
++  if (read(0x800 + 4 * p.slot) != (0x80000000U | stream) ||
++      read(0xc00 + 4 * p.slot) != p.bank)
++    return "SMMU stream mapping readback";
++  return nullptr;
 +}

@@ -16,8 +16,6 @@ typedef struct {
     void (*publish)(void *, size_t);
     void (*acquire)(void *, size_t);
     uint64_t (*now_us)(void);
-    /* Compare with the authenticated local handoff, return 0 only on exact match. */
-    int (*authorize)(const uint8_t *, size_t);
 } D02Port;
 int d02_ufs_bind(const D02Port *, const D02Range *, unsigned count, uint64_t lun_blocks);
 int d02_ufs_window(unsigned, void **, uint64_t *);

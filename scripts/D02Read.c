@@ -1,5 +1,5 @@
 #include "D02Read.h"
-/* Serialized across all nine views. Only the trusted board attacher calls bind.
+/* Serialized across all nine views. D binds the fixed local windows once.
  * No raw range is accepted by either of the consumer calls. */
 static D02Range ranges[9];
 static unsigned char handles[9];
@@ -18,7 +18,7 @@ int d02_ufs_bind(const D02Port *p,const D02Range *r,unsigned count,uint64_t limi
     if(!take())return -1;
     if(state || !p || !r || count!=9 || !limit || limit>0x100000000ULL ||
        !p->hc || ((uintptr_t)p->hc&3) || (uintptr_t)p->dma>UINTPTR_MAX-12288 || !p->dma || !p->iova || (p->iova&4095) || ((uintptr_t)p->dma&4095) ||
-       p->iova>UINT64_MAX-12288 || !p->authorize || !p->now_us || !p->publish || !p->acquire)return done(-1);
+       p->iova>UINT64_MAX-12288 || !p->now_us || !p->publish || !p->acquire)return done(-1);
     for(unsigned i=0;i<9;++i)ranges[i]=r[i];
     r=ranges;
     for(unsigned i=0;i<9;++i){
@@ -29,16 +29,7 @@ int d02_ufs_bind(const D02Port *p,const D02Range *r,unsigned count,uint64_t limi
         for(unsigned j=0;j<i;++j)
             if(a<r[j].first_lba+(r[j].bytes>>12) && r[j].first_lba<a+n)return done(-1);
     }
-    /* Verify exactly the snapshot that will be used, before any controller access. */
-    uint8_t packet[160]={'D','0','2','W','I','N','0','1'};
-    for(unsigned j=0;j<8;++j)packet[8+j]=(uint8_t)(limit>>(8*j));
-    for(unsigned i=0;i<9;++i){
-        for(unsigned j=0;j<8;++j){
-            packet[16+16*i+j]=(uint8_t)(ranges[i].first_lba>>(8*j));
-            packet[24+16*i+j]=(uint8_t)(ranges[i].bytes>>(8*j));
-        }
-    }
-    if(p->authorize(packet,sizeof(packet))!=0 || !idle(p))return done(-1);
+    if(!idle(p))return done(-1);
     port=*p;state=1;return done(0);
 }
 int d02_ufs_window(unsigned i,void **ctx,uint64_t *size){
