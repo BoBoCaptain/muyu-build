@@ -86,20 +86,59 @@ edit(pkg/'Library/MemoryMapLib/MemoryMapLib.c',[
 (driver/'D02.h').write_bytes(Path('D02.h').read_bytes())
 edit(driver/'DarwinBoot.c',[
 (19,18,'#include','#include "D02.h"'),
-(393,392,'STATIC','STATIC UINTN D02Slot=MAX_UINTN;'),
-(406,405,'MemoryCandidate','  UINTN LocalSlot=MAX_UINTN;'),
+(393,392,'STATIC','STATIC UINTN D02Slot=MAX_UINTN, D02Meta[2]={MAX_UINTN,MAX_UINTN};'),
+(406,405,'MemoryCandidate','  UINTN LocalSlot=MAX_UINTN, LocalMeta[2]={MAX_UINTN,MAX_UINTN};'),
 (454,453,'AsciiStrCmp','''    if (AsciiStrCmp((CONST CHAR8 *)(Data+*Offset-36),"d02-ram-overlay")==0) {
       if (LocalSlot!=MAX_UINTN || Length!=64) { return FALSE; }
       LocalSlot=*Offset;
-      for (UINTN K=0; K<64; K++) { if (Data[LocalSlot+K]) { return FALSE; } }
+      if (CompareMem(Data+LocalSlot,D02Overlay,64)!=0) {
+        for (UINTN K=0; K<64; K++) { if (Data[LocalSlot+K]) { return FALSE; } }
+      }
+    }
+    for (UINTN K=0; K<2; K++) {
+      if (!AsciiStrCmp((CONST CHAR8 *)(Data+*Offset-36),K==0 ? "D02OwnerLayout" : "D02WriteMap")) {
+        if (Length!=16 || LocalMeta[K]!=MAX_UINTN || U64(Data+*Offset) || U64(Data+*Offset+8)) { return FALSE; }
+        LocalMeta[K]=*Offset;
+      }
     }'''),
-(482,481,'MemoryCandidate','''  if (LocalSlot!=MAX_UINTN) {
+(482,481,'MemoryCandidate','''  for (UINTN K=0; K<2; K++) {
+    if (LocalMeta[K]!=MAX_UINTN) {
+      if (Path!=2 || D02Meta[K]!=MAX_UINTN) { return FALSE; }
+      D02Meta[K]=LocalMeta[K];
+    }
+  }
+  if (LocalSlot!=MAX_UINTN) {
     if (Path!=1 || D02Slot!=MAX_UINTN) { return FALSE; }
     D02Slot=LocalSlot;
   }'''),
 (546,567,'STATIC',''),
 (618,672,'STATIC',''),
-(781,780,'WindowSize','  D02Slot=MAX_UINTN;'),
+(781,780,'WindowSize','  D02Slot=D02Meta[0]=D02Meta[1]=MAX_UINTN;'),
+(685,684,'*Image;', '''  VOID *D02Blob[2]={NULL,NULL};
+  UINTN D02Bytes[2]={0,0};
+  UINT64 D02Pa[2];'''),
+(845,844,'ReadBootVideo','''  if (!Policies || U64((UINT8 *)Policies+16)!=3) { D02Stop(L"POLICIES"); }
+  for (UINTN K=0; K<2; K++) {
+    if (D02Meta[K]==MAX_UINTN) { D02Stop(L"METADATA SLOT"); }
+    CopyMem(TreePath,Request->KernelPath,Length);
+    if (RETURN_ERROR(StrCatS(TreePath,Length/sizeof(CHAR16)+11,K==0 ? L".owner" : L".wmap"))) { D02Stop(L"METADATA PATH"); }
+    Status=ReadFile(Root,TreePath,K==0 ? 41504 : 524224,&D02Blob[K],&D02Bytes[K]);
+    if (EFI_ERROR(Status) || !D02Blob[K] ||
+        (K==0 ? (D02Bytes[K]<38944 || D02Bytes[K]>41504) : D02Bytes[K]!=524224)) {
+      D02Stop(K==0 ? L"OWNER INPUT" : L"WRITE MAP INPUT");
+    }
+  }'''),
+(856,856,'Used =','''  D02Pa[0]=ALIGN_VALUE(PolicyAddress+PolicySize,SIZE_16KB);
+  D02Pa[1]=ALIGN_VALUE(D02Pa[0]+D02Bytes[0],SIZE_16KB);
+  Used=ALIGN_VALUE(D02Pa[1]+D02Bytes[1],SIZE_16KB)-Address;
+  if (D02Pa[0]<PolicyAddress || D02Pa[1]<D02Pa[0] || Used>WindowSize-BLOCK_SIZE) { D02Stop(L"METADATA RANGE"); }'''),
+(904,903,'FreePool (Image)','''  for (UINTN K=0; K<2; K++) {
+    CopyMem((VOID *)(UINTN)D02Pa[K],D02Blob[K],D02Bytes[K]);
+    WriteUnaligned64((UINT64 *)(UINTN)(TreeAddress+D02Meta[K]),D02Pa[K]);
+    WriteUnaligned64((UINT64 *)(UINTN)(TreeAddress+D02Meta[K]+8),D02Bytes[K]);
+    FreePool(D02Blob[K]); D02Blob[K]=NULL;
+  }'''),
+(954,953,'if (Root','  for (UINTN K=0; K<2; K++) { if (D02Blob[K]) { FreePool(D02Blob[K]); } }'),
 (847,847,'AllocateWindow','''  if (D02Slot==MAX_UINTN) { D02Stop(L"ADT SLOT"); }
   Address=D02_FIRST+(Kernel.Base & (BLOCK_SIZE-1));
   Status=GetMap(&Map,&Capacity,&MapSize,&Key,&Stride);
