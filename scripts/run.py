@@ -47,7 +47,7 @@ def seal(work, age, recipient, output):
 import re
 from collections import deque
 DEVICE='83e837f353f249105f61619ca2f64ceee3ff79dd'
-PAIRED=os.environ.get('CORE_PAIR')=='muyu'
+PAIRED=sys.platform=='linux' or os.environ.get('CORE_PAIR')=='muyu'
 CORE='bc3205393ccc6815a19c00a9d4c866a9aa9d5114' if PAIRED else 'daafee36c6f16d3d0734cf403170e074755ea6cb'
 CI='2c22383c7149f72e6b4a5eba5b8cac9539d7f8b0e7e39df0173ea4bf107371f3'
 def block(lines,start,end):
@@ -150,6 +150,11 @@ def build(work,env,variant):
         step('touch-test','xcrun clang -std=c11 -O2 NvtTouchCore.c Test/touch-core.c -o ../../touch-test && ../../touch-test',board/'drivers/NativeNovatekTouch')
     if core_ok:
         run('references',274,276,core)
+        if linux:
+            step('lzfse',fetch('lzfse/lzfse','e634ca58b4821d9f3d560cdc6df5dec02ffc93fd','lzfse-src')+
+                 'make -C lzfse-src install INSTALL_PREFIX="$PWD/lzfse-prefix" CC=cc')
+            env['PATH']=str(work/'lzfse-prefix/bin')+':'+env['PATH']
+            step('verify-decoder','command -v lzfse')
         run('ipsw',281,282,core)
         if linux:
             step('target-check','./unixnu defconfig muyu-macos_defconfig -D ../UniXNU-uke',core)
