@@ -6,7 +6,18 @@ def require(test):
         raise ValueError('board mismatch')
 
 def adapt(src):
-    original=tomllib.loads(src)['payload']
+    before=tomllib.loads(src)
+    original=before['payload']
+    retired={'RamBlock','VirtioMmioBlock'}
+    selected=before['components']['include']
+    require(retired.issubset(selected))
+    require(not any('component:'+item in before['kernel']['archives'] for item in retired))
+    for item in sorted(retired):
+        src=src.replace('"'+item+'", ','',1)
+    after=tomllib.loads(src)
+    require(after['components']['include']==[x for x in selected if x not in retired])
+    require('VirtioMmioConsole' in after['components']['include'])
+    require(any(x.startswith('build-sheng-source-storage.py ') for x in after['kernel']['archives']))
     require(original['adt']['owned_memory_size']=='0x100000000')
     args=original['kernel_args']
     require(all(args.count(s)==1 for s in ['touch=4','backlight=0','edge-prime-cpu=6','native-source-storage=0','native-ufs-root=0','data-persist=0']))
