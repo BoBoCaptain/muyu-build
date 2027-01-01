@@ -107,7 +107,7 @@ def offline(board):
         'CpuFreqProbe.cpp':[(46,46),(681,681)],
         'GpuPowerProbe.cpp':[(1842,1842),(1911,1912),(2113,2114),(2169,2176)],
         'TouchProbe.cpp':[(31,31),(738,738)],
-        'UkeUsbBoard.cpp':[(5,6),(1817,1832)],
+        'UkeUsbBoard.cpp':[(5,6),(30,32),(1817,1832)],
         'build-macos27-legacy-display.py':[(1022,1085)]}
     for name,ranges in changes.items():
         path=board/drivers.get(name,'scripts' if name.endswith('.py') else 'package')/name
@@ -121,6 +121,15 @@ def offline(board):
             rows[152]=rows[160]='    return 0;\n'
             rows[172]=rows[172].replace('*messageArgument','*')
             rows[318]='        uke_sleep_power_is_blanked()) return false;\n'
+        if name=='UkeUsbBoard.cpp':
+            # No DP window. Fail before training or allocating slots, including on explicit requests.
+            rows[29]='static constexpr bool d02ExternalWindow=false;\n'
+            rows[30]='static uint32_t d02ExternalMapDenied(unsigned,const uint64_t *,unsigned){return 0;}\n'
+            rows[1097]='        const uint32_t fsr = ~0u;\n'
+            rows[1199]='        return false;\n'
+            rows[1200]=''
+            rows[1976]=rows[1976].replace('if (bytes ==','if (d02ExternalWindow && bytes ==')
+            rows=[x.replace('!&uke_ufs_dpu_map_external','!d02ExternalWindow').replace('uke_ufs_dpu_map_external(', 'd02ExternalMapDenied(').replace('native_ufs_dpu_live(1)','~0u') for x in rows]
         if name=='TouchProbe.cpp':
             rows[737]='                    const bool lidClosed = false;\n'
         if name=='GpuPowerProbe.cpp':
@@ -150,7 +159,7 @@ def offline(board):
             rows[1007]="    sep_reg_flags = ('-Oz', '-I', str(sep_dir))\n"
             rows[1016:1020]=['','','',"    print('MinimalAppleSEP: no optional storage bridge')\n"]
         data=''.join(rows)
-        if name in drivers:
+        if name in drivers or name=='UkeUsbBoard.cpp':
             check(not re.search(r'\b(?:native|uke)_ufs_dpu_',re.sub(r'//[^\n]*','',data)))
 
         if name.endswith('.py'):
@@ -171,6 +180,33 @@ def missing_symbols(lines):
                 found.add(clean(m.group(1)))
                 break
     return sorted(found)
+
+def evidence(out):
+    import json
+    cfg=out/'.config'
+    stamp=out/'xnu-inputs.json'
+    order=out/'xnu-patches.list'
+    if cfg.is_file():
+        print('CONFIG-SHA256',digest(cfg),flush=True)
+        for line in cfg.read_text().splitlines():
+            if re.fullmatch(r'CONFIG_XNU_(?:NATIVE_UFS|SOURCE_STORAGE|OWNER_ROOT_TRUST|OWNER_ROOT_AUDIT|TRUST_CACHE_RUNTIME|BRINGUP_OWNER_CACHE|OWNER_CACHE_MOUNT|VERIFIED_ROOT_PROBE)=[yn01]',line):
+                print('CONFIG-CHECK',line,flush=True)
+    if stamp.is_file() and order.is_file():
+        applied=json.loads(stamp.read_text())['patches']
+        check(order.read_text().splitlines()==[x['path'] for x in applied])
+        print('XNU-APPLIED',len(applied),flush=True)
+        for i,item in enumerate(applied):
+            name=Path(item['path']).name
+            check(re.fullmatch(r'[a-zA-Z0-9_.+-]+\.patch',name) and re.fullmatch('[0-9a-f]{64}',item['sha256']))
+            print('XNU-PATCH',i,clean(name),item['sha256'],flush=True)
+    flags=set()
+    for mode in (out/'tree/build/xnu').rglob('.owner-root-probe-mode'):
+        m=re.fullmatch(r'([01]):([01]):([01])(?::[01])+',mode.read_text().strip())
+        if m:flags.add(m.groups())
+    for group in sorted(flags):
+        print('XNU-STAMP probe audit trust',*group,flush=True)
+    if not flags:print('XNU-STAMP UNKNOWN',flush=True)
+
 
 def chained_imports(raw):
     # Diagnostic only: never change the image, its fixups or prelink validation.
@@ -376,6 +412,7 @@ def build(work,env,variant):
             if stage and env.get('UKE_OUT_DIR'):
                 if not run('link-prelink',465,479,core,make=True):
                     link_report(Path(env['UKE_OUT_DIR']))
+                evidence(Path(env['UKE_OUT_DIR']))
                 refresh()
         else:
             step('target-check','./unixnu defconfig muyu-macos_defconfig -D ../UniXNU-uke',core)
