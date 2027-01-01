@@ -79,6 +79,79 @@ git -C {directory} checkout -q --detach {rev}
 test "$(git -C {directory} rev-parse HEAD)" = "{rev}"
 """
 
+
+# Edits apply after the board patches. Exact source hashes guard every range.
+OFFLINE_FILES = {
+    "UkeDpu9Sysctl.c": "bf045f95b36981faa8267b88e8ad0af60fe0fb959b8e902c8a21c21e71a7cefc",
+    "UkeSleep.cpp": "cda196f57e3db0f113580346eb163a8e77cc1e9116cb3be6b8c5ecf5a599a328",
+    "LegacyDisplayProbe.cpp": "40280c8f02024015636c84c758f4cfd33430ebb49e2f9a565695812daf2c5857",
+    "CpuFreqProbe.cpp": "45010c4645e1d11f8632e0417d3401cda4abb97d34bcde8c7a8b4af745c944f0",
+    "GpuPowerProbe.cpp": "12cbea67a19d60c2a1df0abcfd32bbeaa9de93812704d5a2383b0f33fb1d46fe",
+    "TouchProbe.cpp": "b9cc7c856ac22a6fa1ff5d3a177372d8507d363a1d1bc9c4abc032903fe58e85",
+    "UkeUsbBoard.cpp": "c71bade5a392244f312a9413bb0aff95505eae06210ed755ba0bbd80a7af571a",
+    "build-macos27-legacy-display.py": "f1aa86dfa982742efe35958f51cc590a5306d25399a3f742d4494523ddc9483b"
+}
+def offline(board):
+    changes={
+        'UkeDpu9Sysctl.c':[(39,61),(244,490)],
+        'UkeSleep.cpp':[(27,34),(40,46),(50,50),(153,153),(161,163),(193,202),
+                        (206,214),(229,229),(261,264),(301,304),(319,319),(331,331)],
+        'LegacyDisplayProbe.cpp':[(569,572),(575,575),(578,580),(587,587),(605,611),(674,674)],
+        'CpuFreqProbe.cpp':[(46,46),(681,681)],
+        'GpuPowerProbe.cpp':[(1842,1842),(1911,1912),(2113,2114),(2169,2176)],
+        'TouchProbe.cpp':[(31,31),(738,738)],
+        'UkeUsbBoard.cpp':[(5,6),(1817,1832)],
+        'build-macos27-legacy-display.py':[(1022,1085)]}
+    for name,ranges in changes.items():
+        path=board/('scripts' if name.endswith('.py') else 'package')/name
+        src=path.read_text(encoding='utf8')
+        if hashlib.sha256(src.encode()).hexdigest()!=OFFLINE_FILES[name]:
+            raise ValueError('offline source mismatch: '+name)
+        rows=src.splitlines(keepends=True)
+        for start,end in ranges:
+            rows[start-1:end]=['']*(end-start+1)
+        if name=='UkeSleep.cpp':
+            rows[152]=rows[160]='    return 0;\n'
+            rows[172]=rows[172].replace('*messageArgument','*')
+            rows[318]='        uke_sleep_power_is_blanked()) return false;\n'
+        if name=='TouchProbe.cpp':
+            rows[737]='                    const bool lidClosed = false;\n'
+        if name=='GpuPowerProbe.cpp':
+            check(' bt(st=' in rows[2161] and rows[2167].rstrip().endswith(','))
+            rows=[x.replace('if (&native_ufs_dpu_state || &native_legacy_direct)','if (&native_legacy_direct)').replace('smmu=%x flips=', 'flips=') if 'native_ufs_dpu_state' not in x or 'if (&native_ufs_dpu_state' in x else '' for x in rows]
+            rows[2161]=rows[2161].split(' bt(st=')[0]+'\\n",\n'
+            rows[2167]=rows[2167].rstrip()[:-1]+');\n'
+        data=''.join(rows)
+        if name.endswith('.py'):
+            check(data.count('if False:  # D02 offline profile')==3 and 'kb_enabled = False' in data)
+            compile(data,name,'exec')
+        else:
+            check(not re.search(r'\b(?:vt_host_|vt_paravirt_|uke_iris_|uke_wifi_|nw_wifi_|native_wifi_|uke_keyboard_|native_keyboard_|native_bluetooth_|native_audio_|muyu_audio_|uke_bluetooth_|uke_audio_|uke_video_|sheng_adsp_|sheng_wifi_|uke_wpss_|native_adsp_|native_bt_|sheng_battery_)\w*',data))
+            check(data.count('{')==data.count('}'))
+        path.write_text(data,encoding='utf8')
+        print('offline checked',name,flush=True)
+
+def missing_symbols(lines):
+    found=set()
+    for line in lines:
+        for pattern in (r'^\s*"(.+?)", referenced from:',r'(?:undefined symbol:|Undefined symbol:|undefined reference to)\s*[\x60\x27"]?(.+?)[\x27"]?\s*$'):
+            m=re.search(pattern,line)
+            if m:
+                found.add(clean(m.group(1)))
+                break
+    return sorted(found)
+
+def link_report(out):
+    logs=sorted(out.rglob('kernel.log')) or sorted(out.parent.parent.rglob('kernel.log'))
+    if not logs:
+        print('LD-REPORT unavailable',flush=True)
+    for log in logs:
+        with log.open(errors='replace') as f:
+            names=missing_symbols(f)
+        print('LD-REPORT count',len(names),flush=True)
+        for name in names:
+            print('LD-MISSING '+name,flush=True)
+
 def integrate(core,board):
     import tomllib
     scripts=ROOT/'scripts'
@@ -98,6 +171,7 @@ def integrate(core,board):
         dst=board/'package'/name
         check(not dst.exists() and not dst.is_symlink())
         shutil.copyfile(scripts/name,dst)
+    offline(board)
     spec=tomllib.loads((board/'board.toml').read_text(encoding='utf8'))
     payload=spec['payload']
     for flag in ('muyu-ro-root=1','native-source-storage=0','native-ufs-root=0','data-persist=0','log=0','sheng-log=0'):
@@ -223,7 +297,8 @@ def build(work,env,variant):
             stage=run('target',314,361,core)
             refresh()
             if stage and env.get('UKE_OUT_DIR'):
-                run('link-prelink',465,479,core,make=True)
+                if not run('link-prelink',465,479,core,make=True):
+                    link_report(Path(env['UKE_OUT_DIR']))
                 refresh()
         else:
             step('target-check','./unixnu defconfig muyu-macos_defconfig -D ../UniXNU-uke',core)
