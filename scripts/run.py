@@ -43,6 +43,30 @@ def seal(work, age, recipient, output):
     output.parent.mkdir(exist_ok=False)
     shutil.copyfile(tmp, output)
 
+def summary(work):
+    import re
+    labels = ('git','not allowed','unknown option','unknown argument','not found','no such file',
+        'missing','failed to apply','patch failed','cannot apply','patch does not apply',
+        'undefined symbols','fatal error','requires','no rule','refused','unsupported',
+        'unexpected','permission denied','not a git repository','availability','cmake error',
+        'no space','not installed','not supported','bad interpreter','no module','dirty',
+        'unrecognized','no matches','malformed','not available','must be','no target',
+        'already exists','submodule','is required','failed','missing required','not valid')
+    for p in [work/'trace',*(work/'UniXNU/out').glob('**/logs/kernel*.log')]:
+        if not p.is_file() or p.is_symlink():
+            continue
+        with p.open('rb') as f:
+            f.seek(max(0,p.stat().st_size-200000))
+            lines = f.read().decode(errors='ignore').splitlines()
+        print('trace type', int(p.name=='trace'), 'size',p.stat().st_size)
+        for line in lines[-24:]:
+            low=line.lower()
+            tags=[tag for tag in labels if tag in low]
+            numbers=re.findall(r'(?:line |\.sh:|\.py:|\.c:|\.h:)(\d{1,5})\b',low)
+            tools=[name for name in ('git','xnu','clang','unifdef','libdispatch','make','ninja','linker','xcode','python','cmake','patch','arm64','https','sdk','toolchain','kernel','prelink','availability','dyld','driverkit','trustcache','libplatform','bootstrap','corecrypto') if name in low]
+            if tags or numbers or 'error' in low:
+                print('diagnostic',tags,tools,numbers[:4])
+
 def main():
     check(sys.platform == 'darwin' and os.uname().machine == 'arm64')
     with tempfile.TemporaryDirectory() as td:
@@ -61,7 +85,12 @@ def main():
         env = {k:os.environ[k] for k in ('PATH','HOME','LANG','TMPDIR','DEVELOPER_DIR') if k in os.environ}
         print('bootstrap', flush=True)
         try:
-            quiet(['/bin/bash', ROOT/'scripts/build.sh',work],env=env)
+            with (work/'trace').open('xb') as f:
+                subprocess.run(['/bin/bash', ROOT/'scripts/build.sh',work],env=env,
+                               stdout=f,stderr=subprocess.STDOUT,check=True)
+        except subprocess.CalledProcessError:
+            summary(work)
+            raise
         finally:
             phase = work/'phase'
             if phase.is_file() and not phase.is_symlink() and phase.stat().st_size < 32:
