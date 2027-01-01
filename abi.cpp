@@ -16,6 +16,7 @@ template<class T>struct OSSharedPtr {
     T *operator->(){return p;}
 };
 enum {OSNoRetain,kIODirectionInOut,kIOMapAnywhere,kIOMapInhibitCache,kIOMapReadOnly,KERN_SUCCESS=0};
+extern unsigned armcpu_boot_mpidr;
 extern unsigned long long gCounterHz;
 extern void IOLog(const char *,...);
 extern void IOSleep(unsigned);
