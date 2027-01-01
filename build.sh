@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 export LC_ALL=C.UTF-8 GIT_TERMINAL_PROMPT=0
-sudo apt-get -qq update >/dev/null
-sudo apt-get install -y -qq clang-18 lld-18 llvm-18 nasm uuid-dev acpica-tools device-tree-compiler python3-yaml >/dev/null
+export DEBIAN_FRONTEND=noninteractive
+sudo apt-get install -y -qq clang-18 lld-18 llvm-18 nasm uuid-dev acpica-tools device-tree-compiler python3-yaml >/dev/null || { sudo apt-get -qq update >/dev/null; sudo apt-get install -y -qq clang-18 lld-18 llvm-18 nasm uuid-dev acpica-tools device-tree-compiler python3-yaml >/dev/null; }
 top=$PWD
 fetch(){
   echo "source $1 $2"
@@ -26,6 +26,8 @@ fetch google/brotli e230f474b87134e8c6c85b630084c612057f253e core/BaseTools/Sour
 fetch google/brotli e230f474b87134e8c6c85b630084c612057f253e core/MdeModulePkg/Library/BrotliCustomDecompressLib/brotli .
 fetch devicetree-org/pylibfdt cfff805481bdea27f900c32698171286542b8d3c core/MdePkg/Library/BaseFdtLib/libfdt .
 fetch MIPI-Alliance/public-mipi-sys-t 370b5944c046bab043dd8b133727b2135af7747a core/MdePkg/Library/MipiSysTLib/mipisyst .
+fetch DMTF/libspdm f55cf6d48ec69b4ac60a63903e9c6a2cb0fd155d core/SecurityPkg/DeviceSecurity/SpdmLib/libspdm include
+fetch kkos/oniguruma 4ef89209a239c1aea328cf13c05a2807e5c146d1 core/MdeModulePkg/Universal/RegularExpressionDxe/oniguruma src
 export WORKSPACE=$top/u EDK_TOOLS_PATH=$top/core/BaseTools CONF_PATH=$top/conf
 export PACKAGES_PATH=$top/u:$top/u/Platforms/Xiaomi:$top/x/package:$top/db:$top/core:$top/u/Common/Mu:$top/u/Common/Mu_OEM_Sample:$top/u/Silicon/Qualcomm:$top/u/Silicon/Silicium:$top/u/Silicium-ACPI:$top/u/Silicium-ACPI/Platforms/Xiaomi:$top/u/Silicium-ACPI/Silicon/Qualcomm
 export CLANG_BIN=/usr/lib/llvm-18/bin/ PYTHON_COMMAND=python3 SOURCE_DATE_EPOCH=1750000000
