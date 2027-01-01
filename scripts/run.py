@@ -47,8 +47,7 @@ def seal(work, age, recipient, output):
 import re
 from collections import deque
 DEVICE='83e837f353f249105f61619ca2f64ceee3ff79dd'
-PAIRED=sys.platform=='linux' or os.environ.get('CORE_PAIR')=='muyu'
-CORE='bc3205393ccc6815a19c00a9d4c866a9aa9d5114' if PAIRED else 'daafee36c6f16d3d0734cf403170e074755ea6cb'
+CORE='bc3205393ccc6815a19c00a9d4c866a9aa9d5114'
 CI='2c22383c7149f72e6b4a5eba5b8cac9539d7f8b0e7e39df0173ea4bf107371f3'
 def block(lines,start,end):
     body=[]
@@ -117,7 +116,7 @@ def build(work,env,variant):
         return rc==0
     print('device',DEVICE,'core',CORE,flush=True)
     device_ok=step('device',fetch('yym108/UniXNU-muyu',DEVICE,'UniXNU-uke'))
-    core_ok=step('core',fetch('yym108/UniXNU' if PAIRED else 'TongHuaQWQ/UniXNU',CORE,'UniXNU'))
+    core_ok=step('core',fetch('yym108/UniXNU',CORE,'UniXNU'))
     source=board/'.github/workflows/build-kernel-min.yml'
     check(device_ok and digest(source)==CI)
     lines=source.read_text().splitlines()
