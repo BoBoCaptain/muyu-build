@@ -6,10 +6,10 @@ sudo apt-get install -y -qq clang-18 lld-18 llvm-18 nasm uuid-dev acpica-tools d
 top=$PWD
 fetch(){
   echo "source $1 $2"
-  git init -q "$3"
-  git -C "$3" fetch -q --depth=1 --filter=blob:none "https://github.com/$1.git" "$2"
-  test "$(git -C "$3" rev-parse FETCH_HEAD)" = "$2"
-  git -C "$3" checkout -q FETCH_HEAD -- "$4" ':(exclude,glob)**/AGENTS.md' ':(exclude,glob)**/*.pem' ':(exclude,glob)**/*.key' ':(exclude,glob)**/*.pfx' ':(exclude,glob)**/*.p12'
+  mkdir -p "$3"
+  local sel=()
+  if [ "$4" != . ]; then sel=(--wildcards "*/$4/*"); fi
+  curl --fail --silent --show-error -L --retry 3 --max-time 120 "https://codeload.github.com/$1/tar.gz/$2" | tar xz --strip-components=1 -C "$3" --no-same-owner --exclude='AGENTS.md' --exclude='*.pem' --exclude='*.key' --exclude='*.pfx' --exclude='*.p12' "${sel[@]}"
 }
 fetch yym108/uefi-uke ebadfcb97fade460eb3f3aef5bf4e78ef283ee72 u .
 fetch TongHuaQWQ/DarwinBoot 80d1695e9b8f8f83d94ecd04b0d702706dd0f0c9 db DarwinBootPkg
@@ -18,26 +18,21 @@ fetch yym108/UniXNU-muyu 83e837f353f249105f61619ca2f64ceee3ff79dd dev dts
 fetch Allenwdk/UniXNU-sm7675-common e5c8d35c32381613e72d37b5dfdc3d65c923b39e soc dts
 python3 patch.py
 fetch microsoft/mu_basecore cfb93724a06ff86ff5ba971413368a7809ee42a5 core .
-sub(){
-  h=$(git -C "$1" ls-tree FETCH_HEAD "$2" | awk '$1==160000 {print $3}')
-  test -n "$h"
-  fetch "$3" "$h" "$1/$2" .
-}
-sub u Common/Mu microsoft/mu_plus
-sub u Common/Mu_OEM_Sample microsoft/mu_oem_sample
-sub u Silicium-ACPI Project-Silicium/Silicium-ACPI
-sub u Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl openssl/openssl
-sub core BaseTools/Source/C/BrotliCompress/brotli google/brotli
-sub core MdeModulePkg/Library/BrotliCustomDecompressLib/brotli google/brotli
-sub core MdePkg/Library/BaseFdtLib/libfdt devicetree-org/pylibfdt
-sub core MdePkg/Library/MipiSysTLib/mipisyst MIPI-Alliance/public-mipi-sys-t
+fetch microsoft/mu_plus b85fb3793c7a7b1991ceff8257912825025866a9 u/Common/Mu .
+fetch microsoft/mu_oem_sample 8de23f4ae04866a0f4aa8d009f90d232c9bf42b6 u/Common/Mu_OEM_Sample .
+fetch Project-Silicium/Silicium-ACPI 30c0bb1cc98b183ac69a1dd75d22a45375337d9e u/Silicium-ACPI .
+fetch openssl/openssl 67b5686b4419b4cb8caa502711c41815f5279751 u/Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl .
+fetch google/brotli e230f474b87134e8c6c85b630084c612057f253e core/BaseTools/Source/C/BrotliCompress/brotli .
+fetch google/brotli e230f474b87134e8c6c85b630084c612057f253e core/MdeModulePkg/Library/BrotliCustomDecompressLib/brotli .
+fetch devicetree-org/pylibfdt cfff805481bdea27f900c32698171286542b8d3c core/MdePkg/Library/BaseFdtLib/libfdt .
+fetch MIPI-Alliance/public-mipi-sys-t 370b5944c046bab043dd8b133727b2135af7747a core/MdePkg/Library/MipiSysTLib/mipisyst .
 export WORKSPACE=$top/u EDK_TOOLS_PATH=$top/core/BaseTools CONF_PATH=$top/conf
 export PACKAGES_PATH=$top/u:$top/u/Platforms/Xiaomi:$top/x/package:$top/db:$top/core:$top/u/Common/Mu:$top/u/Common/Mu_OEM_Sample:$top/u/Silicon/Qualcomm:$top/u/Silicon/Silicium:$top/u/Silicium-ACPI:$top/u/Silicium-ACPI/Platforms/Xiaomi:$top/u/Silicium-ACPI/Silicon/Qualcomm
 export CLANG_BIN=/usr/lib/llvm-18/bin/ PYTHON_COMMAND=python3 SOURCE_DATE_EPOCH=1750000000
 export PATH=$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_PATH/Source/C/bin:$CLANG_BIN:$PATH
 mkdir -p conf product
 for n in target tools_def build_rule; do cp "$EDK_TOOLS_PATH/Conf/$n.template" "conf/$n.txt"; done
-git -C core apply "$top/u/Resources/MuPatches/Gic-Spurious.patch"
+git -C core apply --no-index "$top/u/Resources/MuPatches/Gic-Spurious.patch"
 report(){
   grep -Ei 'error|not found|failed|exception|undefined|No such|cannot|missing|warning.*treated|^ +[[:alnum:]]+\.inf|fatal' "$1" | tail -24 | cut -c1-320 | sed "s|$top/||g" || :
   tail -10 "$1" | cut -c1-220 | sed "s|$top/||g"
@@ -54,11 +49,19 @@ cd ..
 fv=u/Build/ukePkg/DEBUG_CLANGPDB/FV
 test "$(stat -c %s "$fv/SILICIUM_UEFI.fd")" = 3145728
 find "$fv/Ffs" -iname '*DarwinBoot*' | grep -qi DarwinBoot
-if find "$fv/Ffs" -iname '*ufs*dxe*' | grep -qi ufs; then exit 1; fi
+if find "$fv/Ffs" -mindepth 1 -maxdepth 1 -printf '%f\n' | grep -Ei 'UfsDxe|60FB166A-7362-441E-8CB2-7A59BC5BDDA4|UsbMassStorage|PartitionDxe|SdccDxe|UsbMsdDxe'; then exit 1; fi
 cp "$fv/SILICIUM_UEFI.fd" product/
 clang --target=aarch64-none-elf -c -DFD_BASE=0xa7100000 -DFD_SIZE=0x300000 -DREQUIRES_KERNEL_HEADER=1 u/BootShim/BootShim.S -o shim.o
 llvm-objcopy -O binary shim.o product/shim.bin
 dtc -q -I dts -O dtb -i soc/dts -o product/muyu.dtb dev/dts/muyu.dts
+dt=product/muyu.dtb
+fdtput -p -t x "$dt" /reserved-memory '#address-cells' 2
+fdtput -p -t x "$dt" /reserved-memory '#size-cells' 2
+fdtput "$dt" /reserved-memory ranges
+fdtput -p -t s "$dt" /reserved-memory/splash_region label cont_splash_region
+fdtput -t x "$dt" /reserved-memory/splash_region reg 0 e3940000 0 2b00000
+fdtput -p -t x "$dt" /chosen linux,initrd-start 1000000
+fdtput -t x "$dt" /chosen linux,initrd-end 6000000
 cd product
 sha256sum SILICIUM_UEFI.fd shim.bin muyu.dtb > SHA256SUMS
 cat SHA256SUMS

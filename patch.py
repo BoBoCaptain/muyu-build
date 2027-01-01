@@ -11,10 +11,15 @@ def edit(path,changes):
 for p in [pkg/'uke.dsc',pkg/'Include/DXE.inc']:
     text=p.read_text()
     assert text.count('UkeUfsDxe.inf')==1 and 'DarwinBoot.inf' in text
-    clean='\n'.join(l for l in text.splitlines() if not re.search(r'(?:UfsDxe|SdccDxe)\.inf',l,re.I))+'\n'
+    clean='\n'.join(l for l in text.splitlines() if not re.search(r'(?:UfsDxe|SdccDxe|UsbMsdDxe|UsbMassStorageDxe|PartitionDxe|ULogDxe)\.inf',l,re.I))+'\n'
     assert 'UkeUfsDxe' not in clean
     p.write_text(clean)
 assert re.search(r'UKE_VENDOR_HW\s+= 0',(pkg/'uke.dsc').read_text())
+apr=pkg/'Include/APRIORI.inc'
+apr.write_text(''.join(l for l in apr.read_text().splitlines(True) if not re.search(r'(?:UfsDxe|SdccDxe|UsbMsdDxe|UsbMassStorageDxe|PartitionDxe|ULogDxe)\.inf',l,re.I)))
+dsc=pkg/'uke.dsc'
+dsc.write_text(dsc.read_text().replace('[PcdsFixedAtBuild]','[PcdsFixedAtBuild]\n  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable|TRUE',1))
+edit(Path('x/package/UniXNUPkg/Library/UniXNULib/Inject.c'),[(581,596,'EFI_STATUS','  return Entry->VariableCount==0 ? EFI_SUCCESS : EFI_UNSUPPORTED;')])
 # Preserve firmware-owned low ranges. No free re-discovery in DXE.
 edit(pkg/'Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.c',[
 (60,290,'STATIC',''),(404,430,'inline',''),(529,529,'PublishBlock:',''),
