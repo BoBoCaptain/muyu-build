@@ -1,0 +1,9 @@
+diff --git a/board.toml b/board.toml
+--- a/board.toml
++++ b/board.toml
+@@ -654,4 +653,4 @@
+   "bluetooth=0",
+   "usb=0",
+-  "touch=0",
++  "touch=4",
+   "keyboard=0",

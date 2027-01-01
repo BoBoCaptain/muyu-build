@@ -1,0 +1,736 @@
+diff --git a/board.toml b/board.toml
+--- a/board.toml
++++ b/board.toml
+@@ -350,3 +350,3 @@
+   # with CONFIG_XNU_LOG_USERDATA=y links it and one without builds it and links nothing.
+-  "build-ufs-log.py",
++  # D02 no physical log transport
+   # The comparison kernel the fileset prelink reads, last, as upstream's 26/27 archives do:
+@@ -650,2 +650,3 @@
+   "data-persist=0",
++  "muyu-ro-root=1",
+   "log=0",
+@@ -725,3 +726,3 @@
+ packed_data_ramdisk = true
+-persistent_data = true               # sheng-data-persist keeps Data writes, so Data is not ephemeral storage
++persistent_data = false
+ ipad_identity = true
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -549,3 +549,3 @@
+         raise SystemExit('Set XNU_OWNER_DATA_VOLUME_UUID to the actual observed scratch APFS volume UUID')
+-    text = '#define XNU_OWNER_DATA_VOLUME_UUID "' + value + '"\n'
++    text = '#ifdef __cplusplus\nextern "C" {\n#endif\nextern const char *d02_local_data_uuid(void);\n#ifdef __cplusplus\n}\n#endif\n#define XNU_OWNER_DATA_VOLUME_UUID d02_local_data_uuid()\n'
+ # The SystemOS cryptex volume of this image; the sheng value stays the default of the patch.
+diff --git a/configs/muyu-macos_defconfig b/configs/muyu-macos_defconfig
+--- a/configs/muyu-macos_defconfig
++++ b/configs/muyu-macos_defconfig
+@@ -91,3 +91,3 @@
+ CONFIG_XNU_ARMCPU=y
+-CONFIG_XNU_NATIVE_UFS=y
++CONFIG_XNU_NATIVE_UFS=n
+ # The SystemOS owner cache without the audited root trust path. This is the same bring-up escape hatch
+@@ -182,3 +182,3 @@
+ # was in kernel_args.
+-CONFIG_XNU_BOOT_LOG=y
++CONFIG_XNU_BOOT_LOG=n
+ # The second half of the log survives a reset: every two seconds the same writer appends a 16 KiB
+diff --git a/package/SourceStorage.cpp b/package/SourceStorage.cpp
+--- a/package/SourceStorage.cpp
++++ b/package/SourceStorage.cpp
+@@ -18,9 +18,5 @@
+ extern "C" void source_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
+-extern "C" void source_storage_ufs_init(void) __asm__("__GLOBAL__sub_I_NativeUfs.cpp");
+-extern "C" void source_storage_ram_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
+-extern "C" IOService *native_ufs_source_create(void);
++extern "C" void d02_class_init(void) __asm__("__GLOBAL__sub_I_D02Root.cpp");
++extern "C" bool d02_publish(IOService *);
+ extern "C" bool native_source_root_policies_load(void);
+-// NativeUfs records how far root start got and the last soft-failure reason.
+-extern "C" volatile uint32_t native_ufs_root_step;
+-extern "C" const char *volatile native_ufs_root_failure;
+ extern "C" uint32_t native_adreno_preflight_ready __attribute__((weak_import));
+@@ -36,3 +32,2 @@
+ static const OSMetaClass *storageParent;
+-static IOService *storageDriver;
+ static bool attempted;
+@@ -120,17 +115,2 @@
+ 
+-// The Data seed the loader placed in /chosen/memory-map. Its disk starts after UFS, whose store window
+-// keeps the changed pages of the seed when the board enables persistence.
+-static void start_data_disk(IOService *provider)
+-{
+-    IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+-    const bool seed = map && (map->getProperty("PackedRAMDisk") || map->getProperty("RAMDisk"));
+-    OSSafeReleaseNULL(map);
+-    if (!seed) return;
+-    IOService *disk = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NativeRamBlock"));
+-    if (!disk) panic("SourceStorage: cannot allocate the Data disk");
+-    const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
+-    if (step) panic("SourceStorage: Data disk %s failed", step);
+-    printf("SourceStorage: Data disk started\n");
+-}
+-
+ extern "C" void native_source_storage_start(void)
+@@ -138,5 +118,12 @@
+     unsigned enabled = 0;
+-    if (!PE_parse_boot_argn("native-source-storage", &enabled, sizeof(enabled)) || enabled != 1 || attempted)
+-        return;
++    if (attempted) return;
+     attempted = true;
++    if (!PE_parse_boot_argn("muyu-ro-root", &enabled, sizeof(enabled)) || enabled!=1)
++        panic("D02 verified root disabled");
++    const char *off[]={"native-source-storage","native-ufs-root","data-persist","log","sheng-log"};
++    for (auto arg: off) {
++        unsigned value=1;
++        if (!PE_parse_boot_argn(arg,&value,sizeof(value)) || value) panic("D02 unsafe storage configuration");
++    }
++    // No legacy driver is registered.
+     printf("SourceStorage: GPU external preflight ready=%u before root startup\n",
+@@ -163,4 +150,3 @@
+     source_storage_base_init();
+-    source_storage_ufs_init();
+-    source_storage_ram_init();
++    d02_class_init();
+     status = ukeClassEnd(handle);
+@@ -176,11 +162,3 @@
+         start_image4_dependencies(provider);
+-    storageDriver = native_ufs_source_create();
+-    if (!storageDriver) panic("SourceStorage: cannot allocate UFS service");
+-    const char *step = !storageDriver->init() ? "init" : !storageDriver->attach(provider) ? "attach" :
+-                       !storageDriver->start(provider) ? "start" : nullptr;
+-    if (step)
+-        panic("SourceStorage: UFS %s failed (root step %u: %s)", step, native_ufs_root_step,
+-              native_ufs_root_failure ? native_ufs_root_failure : "no reason recorded");
+-    printf("SourceStorage: UFS started through public IOStorageFamily interface\n");
+-    start_data_disk(provider);
++    if (!d02_publish(provider)) panic("D02 verified roots rejected");
+ }
+diff --git a/package/SourceRootPolicies.cpp b/package/SourceRootPolicies.cpp
+--- a/package/SourceRootPolicies.cpp
++++ b/package/SourceRootPolicies.cpp
+@@ -15,3 +15,3 @@
+ #include "verified_root.h"
+-#include "VerifiedBlockPolicy.h"
++#include "D02Policy.h"
+ 
+diff --git a/package/SourceRootBinding.cpp b/package/SourceRootBinding.cpp
+--- a/package/SourceRootBinding.cpp
++++ b/package/SourceRootBinding.cpp
+@@ -16,3 +16,3 @@
+ extern "C" {
+-int native_ufs_block_authenticates(IOService *provider, const char *uuid, uint8_t *digest);
++int d02_authenticates(IOService *provider, const char *uuid, uint8_t *digest);
+ int native_verified_block_root_authorized(dev_t device);
+@@ -52,3 +52,3 @@
+         for (IOService *provider = media; provider && depth < 64; provider = provider->getProvider(), ++depth) {
+-            const int ufs = native_ufs_block_authenticates(provider, uuid->getCStringNoCopy(), manifestDigest);
++            const int ufs = d02_authenticates(provider, uuid->getCStringNoCopy(), manifestDigest);
+             if (ufs >= 0) {
+diff --git a/package/D02Seed.cpp b/package/D02Seed.cpp
+new file mode 100644
+--- /dev/null
++++ b/package/D02Seed.cpp
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <IOKit/IOLib.h>
++#include <IOKit/storage/IOBlockStorageDevice.h>
++#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSIterator.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++#include <IOKit/IOBSD.h>
++#include <sys/param.h>
++#include <libkern/crypto/sha2.h>
++#include <mach/machine.h>
++#include <machine/machine_routines.h>
++#include <vm/vm_kern.h>
++#include <kern/clock.h>
++#include <kern/thread_call.h>
++#include <pexpert/pexpert.h>
++
++extern "C" {
++extern unsigned long gPhysBase, gPhysSize;
++int native_ram_block_volume_device(const char *, dev_t *, char *, size_t);
++volatile uint32_t native_ram_block_ready = 0;
++volatile uint64_t native_ram_block_bytes = 0;
++volatile uint64_t native_ram_block_reads = 0;
++volatile uint64_t native_ram_block_writes = 0;
++volatile uint64_t native_ram_block_failures = 0;
++volatile uint64_t native_ram_block_resident_bytes = 0;
++volatile uint32_t native_ram_block_sparse = 0;
++volatile uint32_t native_ram_block_seed_released = 0;   // pages of the loader's packed seed returned to the VM
++uint8_t native_ram_block_seed_sha256[32];
++volatile uint32_t native_data_persist_state=0, native_data_persist_header=9;
++// Data disk I/O, in mach_absolute_time ticks: requests and bytes by direction, time from entry to completion (lock waits included),
++// time waiting for locks (the gate; in direct mode also a staging buffer, the page range of a write and a running flush), the longest
++// request; the disk's synchronize (flushes, their time, bitmap blocks written, those the
++// idle timer started). native_data_write_back: 1 when the store runs write back (a write cache, made durable by synchronize).
++volatile uint64_t native_data_io_reads = 0, native_data_io_read_bytes = 0, native_data_io_read_ticks = 0,
++                  native_data_io_writes = 0, native_data_io_write_bytes = 0, native_data_io_write_ticks = 0,
++                  native_data_io_gate_ticks = 0, native_data_io_max_ticks = 0,
++                  native_data_flushes = 0, native_data_flush_ticks = 0, native_data_flush_blocks = 0, native_data_timer_flushes = 0;
++volatile uint32_t native_data_write_back = 0;
++volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
++                  native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
++                  native_data_persist_present = 0;
++}
++extern "C" int d02_seed(IOService *,const char *,uint64_t *,uint8_t *);
++static int selectVolumeSeed(const char *uuid, dev_t *device, char *path, size_t size,
++    uint64_t *seedBase,uint64_t *seedBytes,uint8_t seedDigest[32])
++{
++  if (!uuid || strlen(uuid) != 36 || !device || !path || size < 6) return 0;
++  *device = NODEV;
++  path[0] = 0;
++  OSDictionary *matching = IOService::serviceMatching("IOMedia");
++  OSDictionary *properties = OSDictionary::withCapacity(1);
++  OSString *wanted = OSString::withCString(uuid);
++  if (!matching || !properties || !wanted) {
++    OSSafeReleaseNULL(wanted); OSSafeReleaseNULL(properties); OSSafeReleaseNULL(matching);
++    return 0;
++  }
++  bool ready = properties->setObject("UUID", wanted) && matching->setObject("IOPropertyMatch", properties);
++  wanted->release(); properties->release();
++  OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;
++  matching->release();
++  if (!iterator) return 0;
++  bool selected = false;
++  unsigned matches = 0;
++  dev_t candidate = NODEV;
++  char candidatePath[64] = {};
++  uint64_t base=0,bytes=0;uint8_t hash[32]={};
++  while (OSObject *object = iterator->getNextObject()) {
++    IOService *media = OSDynamicCast(IOService, object);
++    if (!media) continue;
++    if (++matches != 1) { selected = false; break; }
++    OSString *identity = OSDynamicCast(OSString, media->getProperty("UUID"));
++    OSString *name = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
++    OSNumber *mjr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
++    OSNumber *mnr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
++    if (!identity || strcmp(identity->getCStringNoCopy(), uuid) || !name || !mjr || !mnr ||
++        !name->getLength() || name->getLength() >= sizeof(candidatePath) - 6 || name->getLength() >= size - 6 ||
++        mjr->unsigned64BitValue() > 255 || mnr->unsigned64BitValue() > 0xffffff) continue;
++    unsigned depth = 0;
++    for (IOService *provider = media; provider && depth++ < 64; provider = provider->getProvider()) {
++      if (!d02_seed(provider,uuid,&bytes,hash)) continue;
++      candidate = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
++      snprintf(candidatePath, sizeof(candidatePath), "/dev/%s", name->getCStringNoCopy());
++      selected = true;
++      break;
++    }
++  }
++  iterator->release();
++  if (!selected || matches != 1) return 0;
++  *device = candidate;
++  strlcpy(path, candidatePath, size);
++  if(seedBase)*seedBase=base;
++  if(seedBytes)*seedBytes=bytes;
++  if(seedDigest)memcpy(seedDigest,hash,32);
++  return 1;
++}
++
++extern "C" int native_ram_block_volume_device(const char *uuid,dev_t *device,char *path,size_t size) {
++  return selectVolumeSeed(uuid,device,path,size,nullptr,nullptr,nullptr);
++}
++// The GPU addon the loader placed after the trust caches (/chosen/memory-map/GpuAddon, scripts/make-gpu-addon.py), for the kernel's
++// boot-time addon install (kern_exec.c). Boot memory, like the seed: never freed here. Returns 0 without one.
++extern "C" int native_ram_block_gpu_addon(const uint8_t **data,uint64_t *bytes) {
++  if(!data || !bytes)return 0;
++  *data=nullptr;*bytes=0;
++  IORegistryEntry *map=IORegistryEntry::fromPath("/chosen/memory-map",gIODTPlane);
++  if(!map)return 0;
++  OSData *range=OSDynamicCast(OSData,map->getProperty("GpuAddon"));
++  uint64_t physical=0,size=0;
++  if(range && range->getLength()==16){
++    memcpy(&physical,range->getBytesNoCopy(),8);
++    memcpy(&size,static_cast<const uint8_t *>(range->getBytesNoCopy())+8,8);
++  }
++  map->release();
++  if(!size || size>(UINT64_C(64)<<20) || (physical&4095) || physical<gPhysBase || size>gPhysSize || physical-gPhysBase>gPhysSize-size)return 0;
++  *data=reinterpret_cast<const uint8_t *>(ml_static_ptovirt(physical));
++  if(!*data)return 0;
++  *bytes=size;
++  return 1;
++}
++
++extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char *path,size_t size,
++    uint64_t *base,uint64_t *bytes,uint8_t digest[32]) {
++  if(!base || !bytes || !digest)return 0;
++  *base=0;*bytes=0;memset(digest,0,32);
++  return selectVolumeSeed(uuid,device,path,size,base,bytes,digest);
++}
+diff --git a/package/D02Root.cpp b/package/D02Root.cpp
+new file mode 100644
+--- /dev/null
++++ b/package/D02Root.cpp
+@@ -0,0 +1,302 @@
++// SPDX-License-Identifier: MIT
++#include <IOKit/IOLib.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/storage/IOBlockStorageDevice.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/crypto/sha2.h>
++#include <machine/machine_routines.h>
++#include <vm/vm_kern.h>
++#include <vm/vm_map.h>
++#include <vm/vm_kern_xnu.h>
++#include <mach/mach_vm.h>
++#include <sys/param.h>
++#include "verified_root.h"
++#include "D02Policy.h"
++#include "D02Disk.h"
++extern "C" {
++extern unsigned long gPhysBase,gPhysSize;
++extern const struct vr_crypto vr_xnu_crypto;
++extern const uint8_t verified_root_key[];
++}
++extern "C" {extern volatile uint32_t native_ram_block_ready;extern volatile uint64_t native_ram_block_bytes;}
++using namespace d02;
++#include <kern/debug.h>
++#include <IOKit/IOLocks.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSIterator.h>
++#include <IOKit/IOBSD.h>
++#include "D02Read.h"
++namespace {
++static B *allocate(Q size){return static_cast<B*>(IOMallocZero(size));}
++static bool hash(const B *p,Q n,B *out){return vr_xnu_crypto.sha256(p,n,out)!=0;}
++static bool matchHash(const B *p,Q size,const B *expected){
++    B h[32];return hash(p,size,h) && !memcmp(h,expected,32);
++}
++static B *copyToSeal(Q n){
++    vm_offset_t a=0;
++    if(!n || n>0x1000000 || kmem_alloc(kernel_map,&a,round_page(n),
++        static_cast<kma_flags_t>(KMA_KOBJECT|KMA_DATA),VM_KERN_MEMORY_SECURITY)!=KERN_SUCCESS)return nullptr;
++    return reinterpret_cast<B*>(a);
++}
++static bool seal(B *p,Q n){
++    return mach_vm_protect(kernel_map,reinterpret_cast<vm_offset_t>(p),round_page(n),TRUE,VM_PROT_READ)==KERN_SUCCESS;
++}
++// Only boot-reserved private handoff objects. Never a physical device or disk path.
++static const B *ownerObject(const char *name,Q low,Q high,Q &size){
++    auto *m=IORegistryEntry::fromPath("/chosen/memory-map",gIODTPlane);
++    if(!m)return nullptr;
++    auto *data=OSDynamicCast(OSData,m->getProperty(name));
++    Range r{};
++    if(data && data->getLength()==16)memcpy(&r,data->getBytesNoCopy(),16);
++    m->release();
++    if(r.size<low || r.size>high || (r.base&4095) || r.base<gPhysBase ||
++       r.size>gPhysSize || r.base-gPhysBase>gPhysSize-r.size)return nullptr;
++    auto *src=reinterpret_cast<const B*>(ml_static_ptovirt(r.base));
++    B *dst=copyToSeal(r.size);if(!src || !dst)return nullptr;
++    memcpy(dst,src,r.size);size=r.size;return seal(dst,size)?dst:nullptr;
++}
++struct Window {
++    void *ctx;Q size;
++    bool open(U id,Q n){
++        return !d02_ufs_window(id,&ctx,&size) && ctx && size==n;
++    }
++    bool read(Q off,Q n,B *out){
++        return out && ctx && n && off<size && n<=size-off && !d02_ufs_read(ctx,off,n,out);
++    }
++};
++struct Image {
++    Window raw,table;
++    const B *header;B *tree,*leaf;Q tag;
++    vr_view view;B digest[48];char uuid[37];
++    bool init(U id,const B *h,B *tmp){
++        Q n=lengths[id],t=n/128;header=h;
++        if(!h || !raw.open(id,n) || !table.open(id+4,t) ||
++           vr_open_header(h,544,verified_root_key,(id==0||id==3)?3:1,&vr_xnu_crypto,&view)!=VR_OK ||
++           view.image_bytes!=n || view.block_count!=n/P || (t%P))return false;
++        tree=copyToSeal(t/128);leaf=allocate(P);
++        if(!tree || !leaf)return false;
++        SHA256_CTX sum;SHA384_CTX env;
++        SHA256_Init(&sum);SHA384_Init(&env);SHA384_Update(&env,h,544);
++        for(Q at=0;at<t;){
++            Q count=t-at>131072?131072:t-at;
++            if(!table.read(at,count,tmp))return false;
++            SHA256_Update(&sum,tmp,count);SHA384_Update(&env,tmp,count);
++            for(Q j=0;j<count;j+=P)if(!hash(tmp+j,P,tree+(at+j)/128))return false;
++            at+=count;
++        }
++        B actual[32];SHA256_Final(actual,&sum);SHA384_Final(digest,&env);
++        if(memcmp(actual,h+88,32) || !seal(tree,t/128))return false;
++        U k=0;const char *hex="0123456789ABCDEF";
++        for(U i=0;i<16;i++){
++            if(i==4||i==6||i==8||i==10)uuid[k++]='-';
++            uuid[k++]=hex[view.volume_uuid[i]>>4];uuid[k++]=hex[view.volume_uuid[i]&15];
++        }
++        uuid[k]=0;return true;
++    }
++    bool get(Q i,B *out){
++        if(i>=raw.size/P)return false;
++        const Q j=i/128;
++        if(tag!=j+1){tag=0;if(!table.read(j*P,P,leaf))return false;}
++        if(!matchHash(leaf,P,tree+32*j)){tag=0;return false;}
++        tag=j+1;
++        return raw.read(i*P,P,out) && matchHash(out,P,leaf+32*(i%128));
++    }
++};
++static B *mapping(Q pa,Q n,bool ro){
++    auto *d=IOMemoryDescriptor::withPhysicalAddress(pa,n,kIODirectionInOut);
++    if(!d)return nullptr;
++    auto *m=d->map(kIOMapAnywhere|kIOMapCopybackCache|(ro?kIOMapReadOnly:0));
++    d->release();
++    if(!m || m->getPhysicalAddress()!=pa || m->getLength()!=n)return nullptr;
++    auto va=m->getVirtualAddress();
++    if(!va || (va&4095) || va>UINTPTR_MAX-n)return nullptr;
++    return reinterpret_cast<B*>(va); // mapped and retained until reset
++}
++struct DiskIO {
++    const char *volumes;
++    Image images[4];Shadow shadow;
++    B *buf,*guards[8],*parts[390];
++    const B *bits,*body,*initial;
++    IOMemoryDescriptor *client;
++    IOLock *lock;
++    bool armed;
++    bool intact(){
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        for(U i=0;i<4;i++)if(!guard(guards[i*2],i,false)||!guard(guards[i*2+1],i,true))return false;
++        return true;
++    }
++    const B *bind;
++    bool setup(){
++        Q n=0;
++        auto *packet=ownerObject("D02Binding",544+P,544+P,n);
++        if(!packet)return false;
++        bind=packet+544;
++        vr_view policy{};
++        if(vr_open_header(packet,544,verified_root_key,33,&vr_xnu_crypto,&policy)!=VR_OK ||
++           policy.generation!=33 || policy.image_bytes!=P || policy.block_count!=1 ||
++           !matchHash(bind,P,policy.image_sha256) || memcmp(bind,"D02BIND2",8))return false;
++        for(U i=264;i<P;i++)if(bind[i])return false;
++        if(!configure(bind+136,128))return false;
++        auto *m=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(!m)return false;
++        auto *a=OSDynamicCast(OSData,m->getProperty("d02-ram-overlay"));
++        bool ok=a && layout(gPhysBase,gPhysSize,a->getBytesNoCopy(),a->getLength());
++        m->release();if(!ok)return false;
++        for(U i=0;i<4;i++){
++            guards[2*i]=mapping(pool[i].base,P,true);
++            guards[2*i+1]=mapping(pool[i].base+pool[i].size-P,P,true);
++        }
++        if(!intact())return false;
++        lock=IOLockAlloc();buf=allocate(P);
++        shadow.map=reinterpret_cast<U*>(allocate((mainN+iscN)/8*sizeof(U)));
++        shadow.owner=reinterpret_cast<U*>(allocate(cap*sizeof(U)));shadow.limit=cap;
++        return lock && buf && shadow.map && shadow.owner;
++    }
++    B *pageAt(Q i){
++        Place x{};
++        if(!locate(i,x) || x.span>=390 || x.offset+P>x.bytes)return nullptr;
++        B *&p=parts[x.span];if(!p)p=mapping(x.pa,x.bytes,false);
++        return p?p+x.offset:nullptr;
++    }
++    bool permit(Q i){return i<mainN/8 && (bits[i/8]&(1u<<(i%8)));}
++    bool verified(U id,Q i){return images[id].get(i,buf);}
++    bool send(Q at,const B *p,Q n){return client && client->writeBytes(at,p,n)==n;}
++    bool recv(Q at,B *p,Q n){
++        if(initial){if(at || n!=P)return false;memcpy(p,initial,P);return true;}
++        return client && client->readBytes(at,p,n)==n;
++    }
++    bool meta(Q off,Q i){return i<67 && send(off,body+4096+512*i,512);}
++    bool checkpoint(Q bodySize,const B *target){
++        Window snap{};
++        if(d02_ufs_window(8,&snap.ctx,&snap.size) || !snap.ctx || snap.size<12288 || snap.size>(1ULL<<24) || snap.size%P)return false;
++        B *p=allocate(snap.size);if(!p)return false;
++        for(Q j=0;j<snap.size;j+=P)if(!snap.read(j,P,p+j))return false;
++        vr_view v{};const B *b=p+P;
++        if(vr_open_header(p,544,verified_root_key,32,&vr_xnu_crypto,&v)!=VR_OK ||
++           v.generation!=32 || !matchHash(v.volume_uuid,16,target) || v.image_bytes!=snap.size-P ||
++           !matchHash(b,snap.size-P,v.image_sha256) || memcmp(b+32,images[0].view.image_sha256,32) ||
++           memcmp(b+64,images[0].header+88,32) || !matchHash(body,bodySize,b+96))return false;
++        for(U j=544;j<P;j++)if(p[j])return false;
++        bool ok=restore(shadow,*this,b,snap.size-P);IOFree(p,snap.size);return ok;
++    }
++    bool prepare(){
++        if(verified_root_policy_count!=3)return false;
++        Q n=0;
++        const B *volumeHash=bind+8,*bitHash=bind+40,*tableHash=bind+72;
++        auto *local=ownerObject("D02Volumes",111,111,n);
++        if(!local || !matchHash(local,n,volumeHash) || local[36] || local[73] || local[110])return false;
++        volumes=reinterpret_cast<const char *>(local);
++        bits=ownerObject("D02WriteMap",bitBytes,bitBytes,n);
++        if(!bits || !matchHash(bits,n,bitHash))return false;
++        auto *proof=ownerObject("D02OwnerLayout",544+38400,544+40960,n);
++        if(!proof)return false;
++        body=proof+544;n-=544;
++        vr_view v{};const Q geometry[]={end,iscAt,iscN,mainAt,mainN,512};
++        if(vr_open_header(proof,544,verified_root_key,3,&vr_xnu_crypto,&v)!=VR_OK ||
++           v.image_bytes!=n || v.block_count!=10 || !matchHash(body,n,v.image_sha256) ||
++           memcmp(body,"V31DISK1",8) || memcmp(body+8,geometry,sizeof(geometry)) || memcmp(body+56,v.volume_uuid,16))return false;
++        if(memcmp(body+256+88,tableHash,32))return false;
++        B *tmp=allocate(131072);if(!tmp)return false;
++        const unsigned start[]={256,1344,1888,800};
++        for(U j=0;j<4;j++){
++            const B *h=body+start[j];
++            if(j<3 && (verified_root_policies[j].manifestBytes!=544 || !verified_root_policies[j].manifest ||
++                       memcmp(verified_root_policies[j].manifest,h,544)))return false;
++            if(!images[j].init(j,h,tmp) || !verified(j,0) || memcmp(buf+32,"NXSB\0\x10\0\0",8) ||
++               word(buf+40)!=lengths[j]/P || (j==3 && memcmp(buf+72,body+88,16)))return false;
++            for(U i=0;i<j;i++)if(!strcmp(images[i].uuid,images[j].uuid))return false;
++        }
++        IOFree(tmp,131072);
++        return checkpoint(n,bind+104) && intact();
++    }
++};
++static DiskIO disk{};
++}
++extern "C" const char *d02_local_data_uuid(void){
++    return disk.armed ? disk.volumes : nullptr;
++}
++class D02Root : public IOBlockStorageDevice {
++    OSDeclareDefaultStructors(D02Root)
++    U idx=3;
++    bool online=false;
++    char label[12]{};
++public:
++    void setIndex(U i){idx=i;strlcpy(label,i==0?"Main":i==1?"SystemOS":"App",sizeof(label));}
++    bool mainDisk()const{return !idx && online && disk.armed;}
++    Q sectors()const{return idx?lengths[idx]/512:d02::end;}
++    int matches(const char *s,B *out)const{
++        if(!disk.armed || !online || !s || strcmp(disk.images[idx].uuid,s))return 0;
++        if(out)memcpy(out,disk.images[idx].digest,48);
++        return 1;
++    }
++    bool start(IOService *p) override{
++        if(idx>=3 || !IOBlockStorageDevice::start(p))return false;
++        online=true;return true;
++    }
++    void stop(IOService *p) override{IOLockLock(disk.lock);online=false;IOLockUnlock(disk.lock);IOBlockStorageDevice::stop(p);}
++    IOReturn doEjectMedia() override{return kIOReturnUnsupported;}
++    IOReturn doFormatMedia(UInt64) override{return kIOReturnNotWritable;}
++    UInt32 doGetFormatCapacities(UInt64 *,UInt32)const override{return 0;}
++    char *getVendorString() override{return const_cast<char*>("D02");}
++    char *getProductString() override{return label;}
++    char *getRevisionString() override{return const_cast<char*>("1");}
++    char *getAdditionalDeviceInfoString() override{return const_cast<char*>("Verified RO + COW");}
++    IOReturn reportBlockSize(UInt64 *v) override{*v=512;return kIOReturnSuccess;}
++    IOReturn reportMaxValidBlock(UInt64 *v) override{*v=sectors()-1;return kIOReturnSuccess;}
++    IOReturn reportEjectability(bool *v) override{*v=false;return kIOReturnSuccess;}
++    IOReturn reportMediaState(bool *v,bool *c) override{*v=online;if(c)*c=false;return kIOReturnSuccess;}
++    IOReturn reportRemovability(bool *v) override{*v=false;return kIOReturnSuccess;}
++    IOReturn reportWriteProtection(bool *v) override{*v=idx!=0;return kIOReturnSuccess;}
++    IOReturn doSynchronizeCache() override{IOLockLock(disk.lock);bool ok=online && !disk.shadow.dead && disk.intact();if(!ok)disk.shadow.dead=true;IOLockUnlock(disk.lock);return ok?kIOReturnSuccess:kIOReturnIOError;}
++    IOReturn doSynchronize(UInt64,UInt64,IOOptionBits) override{return doSynchronizeCache();}
++    IOReturn getWriteCacheState(bool *v) override{*v=false;return kIOReturnSuccess;}
++    IOReturn setWriteCacheState(bool) override{return kIOReturnUnsupported;}
++
++    IOReturn doAsyncReadWrite(IOMemoryDescriptor *b,UInt64 block,UInt64 n,IOStorageAttributes *,IOStorageCompletion *c) override{
++        if(!b || !c || !c->action || !n || idx>2 || block>=sectors() || n>sectors()-block ||
++           b->getLength()<n*512 || (b->getDirection()!=kIODirectionIn && b->getDirection()!=kIODirectionOut))
++            return kIOReturnBadArgument;
++        IOLockLock(disk.lock);
++        if(!online || !disk.armed || disk.shadow.dead){IOLockUnlock(disk.lock);return kIOReturnNotReady;}
++        disk.client=b;Q done=0;
++        auto rc=disk.shadow.request(disk,idx,block,n,b->getDirection()==kIODirectionOut,done);
++        disk.client=nullptr;
++        if(!disk.intact() || (rc==Good && done!=n*512)){disk.shadow.dead=true;rc=Bad;}
++        IOLockUnlock(disk.lock);
++        if(rc==Bad)panic("D02 root verification or RAM guard failed");
++        IOReturn code=rc==Good?kIOReturnSuccess:rc==Full?kIOReturnNoSpace:rc==Protected?kIOReturnNotWritable:kIOReturnIOError;
++        c->action(c->target,c->parameter,code,done);return kIOReturnSuccess;
++    }
++};
++OSDefineMetaClassAndStructors(D02Root,IOBlockStorageDevice)
++extern "C" int d02_authenticates(IOService *p,const char *s,B *out){
++    D02Root *d=OSDynamicCast(D02Root,p);return d?d->matches(s,out):-1;
++}
++extern "C" int d02_seed(IOService *p,const char *s,uint64_t *bytes,uint8_t *digest){
++    auto *d=OSDynamicCast(D02Root,p);
++    if(!d || !s || !bytes || !digest || !d->mainDisk() ||
++       !disk.armed || !disk.volumes ||
++       (strcmp(s,disk.volumes) && strcmp(s,disk.volumes+37) &&
++        strcmp(s,disk.volumes+74)))return 0;
++    *bytes=lengths[0];memcpy(digest,disk.images[0].view.image_sha256,32);return 1;
++}
++extern "C" bool d02_publish(IOService *p){
++    if(disk.armed || !disk.setup())return false;
++    IOLog("D02 COW R2 usable=393216 guards=8\n");
++    if(!disk.prepare())return false;
++    native_ram_block_bytes=lengths[0];
++    native_ram_block_ready=1;
++    D02Root *roots[3]{};
++    for(U i=0;i<3;i++){
++        auto *d=new D02Root;
++        if(!d || !d->init(nullptr))return false;
++        d->setIndex(i);
++        if(!d->attach(p) || !d->start(p))return false;
++        roots[i]=d;
++    }
++    disk.armed=true;
++    for(auto *d:roots)d->registerService();
++    IOLog("D02 verified windows=9 roots=3 COW pages=%u\n",disk.shadow.used);return true;
++}
+diff --git a/package/D02Disk.h b/package/D02Disk.h
+new file mode 100644
+--- /dev/null
++++ b/package/D02Disk.h
+@@ -0,0 +1,146 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdint.h>
++#include <string.h>
++namespace d02 {
++using U=uint32_t;using Q=uint64_t;using B=uint8_t;
++constexpr Q P=4096,cap=393216;
++struct Range{Q base,size;};
++static Q mainN,iscN,iscAt,mainAt,end,bitBytes,lengths[4],low,high;
++static Range pool[4];
++inline Q word(const B *p){Q x=0;memcpy(&x,p,8);return x;}
++inline bool configure(const B *p,Q n){
++    if(!p || n!=128 || mainN)return false;
++    Q m=word(p),i=word(p+8),a=word(p+16),tail=word(p+24);
++    Q sys=word(p+32),app=word(p+40),lo=word(p+112),hi=word(p+120);
++    if(!m || !i || m>(1ULL<<26) || i>(1ULL<<24) || (m%1024) || (i%1024) ||
++       a<34 || tail<33 || a>(1ULL<<24) || tail>(1ULL<<24) ||
++       !sys || !app || sys>(1ULL<<35) || app>(1ULL<<35) || sys%(128*P) || app%(128*P) ||
++       !lo || lo>hi || hi>(1ULL<<48) || (lo|hi)%P)return false;
++    Range r[4];memcpy(r,p+48,sizeof(r));Q pages=0;
++    for(U j=0;j<4;j++){
++        Q b=r[j].base,z=r[j].size;
++        if(!b || b>(1ULL<<48) || (b|z)%P || z<3*P || z>(cap+2)*P)return false;
++        for(U k=0;k<j;k++)if(b<r[k].base+r[k].size && r[k].base<b+z)return false;
++        pages+=z/P-2;
++    }
++    if(pages!=cap)return false;
++    memcpy(pool,r,sizeof(r));low=lo;high=hi;
++    mainN=m;iscN=i;iscAt=a;mainAt=a+i;end=mainAt+m+tail;bitBytes=m/64;
++    lengths[0]=m*512;lengths[1]=sys;lengths[2]=app;lengths[3]=i*512;
++    return true;
++}
++inline bool layout(Q base,Q size,const void *bytes,Q n){
++    if(!mainN || !bytes || n!=64 || size!=(1ULL<<32) || (base&4095) ||
++       base<low || base>high || memcmp(bytes,pool,64))return false;
++    for(auto r:pool)if(r.base<base+size && base<r.base+r.size)return false;
++    return true;
++}
++inline bool guard(const volatile B *p,U i,bool last){
++    if(!p || i>=4)return false;
++    for(U k=0;k<P;k++)if(p[k]!=(last?0xb0:0xa0)+i)return false;
++    return true;
++}
++struct Place {U span; Q pa,bytes,offset;};
++inline bool locate(Q id,Place &x){
++    U span=0;
++    for(auto r:pool){
++        Q n=r.size/P-2;
++        if(id<n){
++            Q begin=id/1024*1024,remain=n-begin;
++            x={U(span+begin/1024),r.base+P+begin*P,(remain<1024?remain:1024)*P,(id-begin)*P};
++            return true;
++        }
++        span+=U((n+1023)/1024);id-=n;
++    }
++    return false;
++}
++enum Status {Good,Invalid,Protected,Full,Bad,Short};
++struct Shadow {
++    U *map,*owner,used,limit;
++    bool dead;
++    // Zero slot means no overlay. Older page contents are unreachable after reboot.
++    template<class IO> Status io(IO &port,U unit,Q sector,Q count,bool write,Q &done){
++        if(dead || !map || !owner || unit>3 || !count || sector>=lengths[unit]/512 ||
++           count>lengths[unit]/512-sector)return Invalid;
++        if(write && unit!=0 && unit!=3)return Protected;
++        Q first=sector/8,last=(sector+count-1)/8;
++        if(write){
++            U need=0;
++            for(Q i=first;i<=last;i++){
++                if(!unit && !port.permit(i))return Protected;
++                if(!map[unit?mainN/8+i:i])need++;
++            }
++            if(used>limit || need>limit-used)return Full;
++        }
++        Q at=sector*512,left=count*512;
++        while(left){
++            Q i=at/P,off=at%P,n=P-off;if(n>left)n=left;
++            const bool writable=unit==0 || unit==3;
++            U key=U(i+(unit==3?mainN/8:0));
++            U id=writable?map[key]:0;
++            B *base=nullptr;
++            if(id){
++                if(id>used || id>limit || owner[id-1]!=key || !(base=port.pageAt(id-1))){dead=true;return Bad;}
++                memcpy(port.buf,base,P);
++            }else if(!port.verified(unit,i)){dead=true;return Bad;}
++            if(write){
++                if(!port.recv(done,port.buf+off,n))return Short;
++                if(!base && !(base=port.pageAt(used))){dead=true;return Bad;}
++                memcpy(base,port.buf,P);
++                if(!id){owner[used]=key;map[key]=++used;}
++            }else if(!port.send(done,port.buf+off,n))return Short;
++            left-=n;at+=n;done+=n;
++        }
++        return Good;
++    }
++    template<class IO> Status request(IO &port,U disk,Q b,Q n,bool write,Q &done){
++        if(dead || disk>=3 || !n || done)return Invalid;
++        if(!port.intact()){dead=true;return Bad;}
++        if(disk)return io(port,disk,b,n,write,done);
++        if(b>=end || n>end-b)return Invalid;
++        if(write && !((b>=iscAt && b<mainAt && n<=mainAt-b) ||
++                      (b>=mainAt && b<mainAt+mainN && n<=mainAt+mainN-b)))return Protected;
++        while(n){
++            Q k=n;Status rc=Good;
++            if(b>=iscAt && b<mainAt+mainN){
++                bool aux=b<mainAt;Q remaining=(aux?mainAt:mainAt+mainN)-b;
++                if(k>remaining)k=remaining;
++                rc=io(port,aux?3:0,b-(aux?iscAt:mainAt),k,write,done);
++            }else{
++                if(write)return Protected;
++                k=1;
++                if(b<34 || b>=end-33){
++                    Q index=b<34?b:34+(b-(end-33));
++                    if(!port.meta(done,index))return Short;
++                }else{
++                    memset(port.buf,0,512);if(!port.send(done,port.buf,512))return Short;
++                }
++                done+=512;
++            }
++            if(rc!=Good)return rc;
++            b+=k;n-=k;
++        }
++        return Good;
++    }
++};
++template<class IO> bool restore(Shadow &s,IO &port,const B *body,Q size){
++    if(!body || size<4096 || s.used || word(body)!=0x3141544144373256ULL ||
++       word(body+16)!=mainN || word(body+24)!=P)return false;
++    Q n=word(body+8),previous=0;
++    if(!n || n>2048 || ((4096+n*4104+4095)&~Q(4095))!=size)return false;
++    for(Q j=0;j<n;j++){
++        const B *item=body+4096+j*4104;Q i=word(item);
++        if(i>=mainN/8 || (j && i<=previous) || !port.permit(i))return false;
++        previous=i;
++    }
++    for(Q j=0;j<n;j++){
++        const B *item=body+4096+j*4104;Q done=0;
++        port.initial=item+8;
++        auto r=s.io(port,0,word(item)*8,8,true,done);
++        port.initial=nullptr;
++        if(r!=Good || done!=P)return false;
++    }
++    return true;
++}
++}
+diff --git a/package/D02Policy.h b/package/D02Policy.h
+new file mode 100644
+--- /dev/null
++++ b/package/D02Policy.h
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdint.h>
++struct NativeVerifiedBlockPolicy {const uint8_t *manifest;uint64_t manifestBytes;};
++extern "C" {
++extern NativeVerifiedBlockPolicy verified_root_policies[16];
++extern uint64_t verified_root_policy_count;
++}

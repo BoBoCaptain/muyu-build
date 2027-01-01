@@ -1,0 +1,65 @@
+diff --git a/scripts/build-sheng-source-storage.py b/scripts/build-sheng-source-storage.py
+--- a/scripts/build-sheng-source-storage.py
++++ b/scripts/build-sheng-source-storage.py
+@@ -200,6 +200,3 @@
+     boot_log_defaults = out / 'BootLogDefaults.c'
+-    boot_log = optional_source('BootLog.c')
+-    # Uke's recovery reader consumes UKELLOG1 records from its existing writer.
+-    # Prefer a board's BootLog when present; never run two writers on one window.
+-    uke_log = optional_source('UkeLastLog.c') if boot_log is None else None
++    boot_log = uke_log = None
+     if boot_log is not None:
+@@ -236,3 +233,3 @@
+                 '-I', str(ROOT / 'drivers/VirtioMmioBlock'), '-I', str(tree / '.cache/xnu-work/osfmk')]
+-    flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',
++    flags = ['-DNATIVE_VERIFIED_BLOCK=1',
+              '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']
+@@ -251,3 +248,4 @@
+     # The RAM disk carries the Data seed; like NativeUfs its class registers with the source storage classes.
+-    sources = [base, device / 'drivers/ShengUfs/NativeUfs.cpp', ROOT / 'drivers/RamBlock/NativeRamBlock.cpp',
++    sources = [base, device_source('D02Root.cpp'), device_source('D02Seed.cpp'),
++               device_source('D02Read.c'),
+                device_source('SourceStorage.cpp'), device_source('SourceRootPolicies.cpp'),
+@@ -257,15 +255,6 @@
+                ROOT / 'kits/VerifiedRoot/adapters/xnu_crypto.c', anchor]
+-    if uke_log is not None:
+-        sources += [uke_log, device_source('CrashLogProbe.c')]
++    # I supplies the bounded transport. Keep the watchdog policy.
++    if any(src.name in ('NativeUfs.cpp','NativeRamBlock.cpp','NativeVirtioBlock.cpp','UfsLog.cpp','UkeLastLog.c') for src in sources):
++        raise SystemExit('D02 unexpected physical backend')
+     if int(os.environ['UNIXNU_IOS_VERSION'].split('.')[0]) >= 27:
+-        # The source path does not run BootProgress's process worker. Reuse its
+-        # native capture code in a separate worker owned by the UFS log.
+-        flags.append('-DNATIVE_BOOT_PROCESS_CAPTURE=1')
+-        # Uke's display archive owns both probes. Other boards compile the available probes here.
+-        probes = ('BootProcessWorker.c',) if uke_log is not None else ('BootProcessProbe.c', 'BootUiTraceProbe.c', 'BootProcessWorker.c')
+-        sources += [source for source in
+-                    (optional_source(name) for name in probes)
+-                    if source is not None]
+-        # The launchd job policy (sheng-disable-watchdogd, sheng-lite, sheng-disable-jobs, sheng-setup) that BootProgress carries on
+-        # iPadOS 17; the kernel runs it after the Data mount.
+         policy = optional_source('BootWatchdogPolicy.c')
+@@ -273,9 +262,3 @@
+             sources.append(policy)
+-        # The diagnostic file export (sheng-diag-export): the unified log, crash reports and a screenshot, read through the VFS.
+-        for name in ('BootDiagExport.c', 'WifiFirmware.c', 'BluetoothFirmware.c'):
+-            export = optional_source(name)
+-            if export is not None:
+-                sources.append(export)
+-    # Uke's legacy-display archive already owns this shared trace implementation.
+-    latency = optional_source('BootLatencyTrace.c') if uke_log is None else None
++    latency = None
+     if latency is not None:
+@@ -297,3 +280,3 @@
+         target.check_object(output.read_bytes(), source.name)
+-        if source.name in ('IOBlockStorageDevice.cpp', 'NativeUfs.cpp', 'NativeRamBlock.cpp'):
++        if source.name in ('IOBlockStorageDevice.cpp', 'D02Root.cpp'):
+             late = output.with_suffix('.late.o')
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -472,3 +472,3 @@
+         raise SystemExit('Set XNU_OWNER_DATA_VOLUME_UUID to the actual observed scratch APFS volume UUID')
+-    text = '#define XNU_OWNER_DATA_VOLUME_UUID "' + value + '"\n'
++    text = '#ifdef __cplusplus\nextern "C" {\n#endif\nextern const char *d02_local_data_uuid(void);\n#ifdef __cplusplus\n}\n#endif\n#define XNU_OWNER_DATA_VOLUME_UUID d02_local_data_uuid()\n'
+ # The SystemOS cryptex volume of this image; the sheng value stays the default of the patch.

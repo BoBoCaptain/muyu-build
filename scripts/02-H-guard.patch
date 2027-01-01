@@ -1,0 +1,922 @@
+diff --git a/board.toml b/board.toml
+--- a/board.toml
++++ b/board.toml
+@@ -619,10 +619,9 @@
+   "armcpu-spi-ipi=1",
+   "armcpu-edge=1",
+   "smp=1",
+-  "edge-prime-cpu=7",
++  "edge-prime-cpu=6",
+   "use_contiguous_hint=0",
+   "-no_slto_panic",
+-  "uke-stall-off=1",
+   "timebase-hz=24000000",
+   "kt_fixed_zones=120",
+   "offline-legacy-register=1",
+@@ -721,7 +720,7 @@
+ # publishes /chosen/boot-manifest-hash + owner-boot-manifest-domain from the verified OS + SystemOS
+ # digests and refuses with EAUTH (80) if /chosen/boot-manifest-hash already exists in the ADT.
+ # boot_manifest_hash = "5fd2fc139b688ddf071aa815c1ea75d26bcd994a528cf02e365661eab5139ec7b580d63ca9319e218962a2236f23faca"
+-cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
++cpu_regs = "0,0x100,0x300,0x400,0x500,0x600,0x700"
+ packed_data_ramdisk = true
+ persistent_data = true               # sheng-data-persist keeps Data writes, so Data is not ephemeral storage
+ ipad_identity = true
+@@ -783,9 +782,6 @@
+ # truthful value: no hardware text lockdown here. ctables/verify fixtures in the reference check the
+ # missing/wrong-width/unprotected/protected cases; the missing case is this board until now.
+ kernel-ctrr-to-be-enabled = 0
+-# Disable DEVELOPMENT-kernel 500 us interrupt-masked panic (SCHED_HYGIENE_MODE_PANIC -> OFF),
+-# which tripped at 533 us during bt162-wifi-live boot (osfmk/arm/arm_init.c:130).
+-interrupt-masked-debug-mode = 0
+ # `embedded-panic-log-size` deliberately absent: panic_region writes it, and
+ # SecureDTGetProperty returns the FIRST property of a name, so a copy here wins
+ # over the one that matches pram.reg -- which is how 0x380000 (the old
+@@ -870,9 +866,6 @@
+ # boot order -- either early init disables preemption before ml_set_interrupts_enabled(TRUE) is reached,
+ # or the loader hands off with DAIF masked where iBoot would not. Once that is understood, SCHED_HYGIENE
+ # can be turned back on (mode 2) and the timeout becomes a useful tripwire again instead of a wall.
+-[adt.chosen.machine-timeouts.u32]
+-sched-preemption-disable-mode = 0
+-interrupt-masked-debug-mode = 0
+ 
+ [adt.defaults.u32]
+ sleep-disabled = 1
+diff --git a/dts/muyu.dts b/dts/muyu.dts
+--- a/dts/muyu.dts
++++ b/dts/muyu.dts
+@@ -32,10 +32,9 @@
+         #address-cells = <2>;
+         #size-cells = <0>;
+         timebase-frequency = <19200000>;
+-        // Eight Kryo cores at Affinity1 0x000..0x700 (3x A520 E + 4x A720 + 1x X4 P).
++        // D02: reserve A520 affinity 0x200 for the one-shot deadline.
+         cpu0: cpu@0   { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x000>; };
+         cpu1: cpu@100 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x100>; };
+-        cpu2: cpu@200 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x200>; };
+         cpu3: cpu@300 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x300>; };
+         cpu4: cpu@400 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x400>; };
+         cpu5: cpu@500 { device_type = "cpu"; compatible = "arm,cortex-a720"; reg = <0 0x500>; };
+@@ -59,7 +58,6 @@
+ // AMP/Edge E/P split matching stock muyu DT frequency domains (0..2 E, 3..7 P).
+ &cpu0 { unixnu,cluster-type = "E"; };
+ &cpu1 { unixnu,cluster-type = "E"; };
+-&cpu2 { unixnu,cluster-type = "E"; };
+ &cpu3 { unixnu,cluster-type = "P"; };
+ &cpu4 { unixnu,cluster-type = "P"; };
+ &cpu5 { unixnu,cluster-type = "P"; };
+diff --git a/package/BootWatchdogPolicy.c b/package/BootWatchdogPolicy.c
+--- a/package/BootWatchdogPolicy.c
++++ b/package/BootWatchdogPolicy.c
+@@ -1,228 +1,8 @@
+ // SPDX-License-Identifier: MIT
+-// Explicit temporary bring-up policy for an unavailable watchdog backend.
+-// Runs after writable scratch Data mounts, before the unchanged launchd exec.
+-#include <sys/param.h>
+-#include <sys/systm.h>
+-#include <sys/proc.h>
+-#include <sys/sysproto.h>
+-#include <sys/fcntl.h>
+-#include <sys/stat.h>
+-#include <pexpert/pexpert.h>
+-#include <kern/thread.h>
+-#include <kern/clock.h>
+-#include <kern/sched_prim.h>
+-#include <mach/mach_time.h>
+-
+-static const char policy_head[] =
+- "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+- "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+- "<plist version=\"1.0\"><dict>";
+-static const char policy_watchdogd[]="<key>com.apple.watchdogd</key><true/><key>com.apple.watchdog</key><true/>";
+-// Bring-up isolation: hardware stacks show identityservicesd, contextstored and locationd in a
+-// cycle of synchronous XPC waits. A disabled job makes its Mach service lookups fail instead of hang.
+-// sheng-disable-jobs=<label>[,<label>...] (restricted label characters, bounded length).
+-static const char policy_tail[]="</dict></plist>\n";
+-// sheng-lite=1: jobs that only reach for the network, iCloud or the photo library and have nothing to do on this tablet (no radios, no accounts),
+-// all of which start at the first boot of a fresh Data and compete with SpringBoard for the CPU and for memory. The first four are the
+-// cycle of synchronous XPC waits the isolation work found. Labels are the ones in the target's own LaunchDaemons.
+-static const char lite_jobs[]=
+- "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,com.apple.bluetoothd,"
+- "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
+- "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
+- "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
+- // Crash or respawn loops seen on hardware (int-176): fairplayd.A2 is KeepAlive and exits at once (22 launches in 6 minutes), passd crashes,
+- // obliteration is a data-wipe daemon with nothing to do here. iconservicesagent also dies in CI::GLContext::init, but disabling it leaves
+- // the icons missing (seen on hardware). It is disabled here temporarily to test whether the Settings scene-create watchdog depends on it.
+- "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,";
+-// iconservicesagent dies in CI::GLContext::init when no graphics backend exists; sheng-iconservices=1 re-enables it for the
+-// Metal addon image, where CoreImage uses the native Metal device instead of the null GL function table.
+-static const char lite_icons[]="com.apple.iconservicesagent,com.apple.iconservices.iconservicesagent";
+-static char policy[2048],jobs[200];
+-volatile int sheng_watchdog_policy_status=-1;
+-
+-// sheng-setup=1 or sheng-data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
+-// iPadOS writes them again when Setup finishes, so later boots do not show it. Absent files are fine.
+-static int sheng_boot_setup_reset(proc_t p,uint64_t scratch) {
+- static const char *const files[]={
+-  "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
+-  "/private/var/mobile/Library/Preferences/com.apple.purplebuddy.notbackedup.plist"};
+- for(unsigned i=0;i<sizeof(files)/sizeof(files[0]);++i) {
+-  int32_t result=0;
+-  int error=copyout(files[i],scratch,strlen(files[i])+1);
+-  if(error)return error;
+-  struct unlink_args rm={.path=scratch};
+-  error=unlink(p,&rm,&result);
+-  if(error && error!=ENOENT)return error;
+- }
+- return 0;
++// D02 never edits launch policy or creates administrator overrides.
++#include <stdint.h>
++volatile int sheng_watchdog_policy_status=0;
++int sheng_boot_watchdog_policy(void *, uint64_t);
++int sheng_boot_watchdog_policy(void *p, uint64_t scratch) {
++ (void)p; (void)scratch; return 0;
+ }
+-
+-// One comma-separated label at *c into the policy as a disabled key; advances *c past it.
+-static int append_job(const char **cursor) {
+- const char *c=*cursor,*e=c;while(*e && *e!=',')++e;
+- if(e>c) {
+-  if(strlcat(policy,"<key>",sizeof(policy))>=sizeof(policy))return EINVAL;
+-  size_t at=strlen(policy);if(at+(size_t)(e-c)+1>=sizeof(policy))return EINVAL;
+-  memcpy(policy+at,c,(size_t)(e-c));policy[at+(size_t)(e-c)]=0;
+-  if(strlcat(policy,"</key><true/>",sizeof(policy))>=sizeof(policy))return EINVAL;
+- }
+- *cursor=*e?e+1:e;return 0;
+-}
+-
+-// The boot-log archive compiles against the exported headers only; the
+-// scheduler entry point and priority below are private osfmk declarations.
+-extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
+-                                                  void *parameter, int priority,
+-                                                  thread_t *new_thread);
+-#define BASEPRI_PREEMPT 92
+-
+-// The device runs under Gunyah and the hypervisor keeps a virtual watchdog for
+-// this VM. Android's gh_virt_wdt pets it from a timer; the UEFI pet only covers
+-// the firmware handoff, and the CPU display renderer can take minutes, so keep
+-// petting it from a kernel thread even when boot-progress is compiled out.
+-static volatile unsigned uke_gunyah_wdt_pets;
+-static volatile int uke_gunyah_wdt_last;
+-static bool uke_gunyah_wdt_petting;
+-
+-void uke_gunyah_wdt_sleep_tick(void);
+-void uke_gunyah_wdt_sleep_tick(void) {
+- if (!__atomic_load_n(&uke_gunyah_wdt_petting, __ATOMIC_ACQUIRE)) return;
+- register uint64_t x0 __asm("x0")=0x86000007;
+- register uint64_t x1 __asm("x1")=0;
+- register uint64_t x2 __asm("x2")=0;
+- register uint64_t x3 __asm("x3")=0;
+- register uint64_t x4 __asm("x4")=0;
+- register uint64_t x5 __asm("x5")=0;
+- register uint64_t x6 __asm("x6")=0;
+- register uint64_t x7 __asm("x7")=0;
+- __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5),"r"(x6),"r"(x7) : "memory");
+- __atomic_store_n(&uke_gunyah_wdt_last, (int)x0, __ATOMIC_RELAXED);
+- __atomic_fetch_add(&uke_gunyah_wdt_pets, 1u, __ATOMIC_RELAXED);
+-}
+-
+-static void uke_gunyah_wdt_pet_thread(void *arg, wait_result_t result) {
+- (void)arg;(void)result;
+- __atomic_store_n(&uke_gunyah_wdt_petting, true, __ATOMIC_RELEASE);
+- for (;;) {
+-  uke_gunyah_wdt_sleep_tick();
+-  assert_wait_timeout((event_t)&uke_gunyah_wdt_pet_thread,THREAD_UNINT,1000,NSEC_PER_MSEC);
+-  thread_block(THREAD_CONTINUE_NULL);
+- }
+-}
+-// Printing lives on its own thread: kprintf can block on the video console
+-// once the display stack owns the panel, and that must never stop the pets.
+-static void uke_gunyah_wdt_log_thread(void *arg, wait_result_t result) {
+- (void)arg;(void)result;
+- for (;;) {
+-  uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+-  printf("sheng bring-up Gunyah watchdog pets=%u last=%d t=%llus\n",
+-   uke_gunyah_wdt_pets,uke_gunyah_wdt_last,(unsigned long long)(ns/1000000000ULL));
+-  assert_wait_timeout((event_t)&uke_gunyah_wdt_log_thread,THREAD_UNINT,10000,NSEC_PER_MSEC);
+-  thread_block(THREAD_CONTINUE_NULL);
+- }
+-}
+-static int uke_gunyah_wdt_started;
+-static void uke_gunyah_wdt_start(void) {
+- thread_t thread;
+- if(uke_gunyah_wdt_started)return;
+- uke_gunyah_wdt_started=1;
+- // Raise the hypervisor bite time before petting: a kernel hang then shows as
+- // a long freeze instead of a reset 30 s later, which separates a hang from
+- // a power/PMIC reset. 0xffff is the cookie UEFI passes for the same call.
+- {
+-  register uint64_t x0 __asm("x0")=0x86000008;
+-  register uint64_t x1 __asm("x1")=0xffff;
+-  register uint64_t x2 __asm("x2")=300000;
+-  register uint64_t x3 __asm("x3")=0;
+-  register uint64_t x4 __asm("x4")=0;
+-  register uint64_t x5 __asm("x5")=0;
+-  register uint64_t x6 __asm("x6")=0;
+-  register uint64_t x7 __asm("x7")=0;
+-  __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1) : "r"(x2),"r"(x3),"r"(x4),"r"(x5),"r"(x6),"r"(x7) : "memory");
+-  printf("sheng bring-up Gunyah watchdog bite=300000 status=%d\n",(int)x0);
+- }
+- kern_return_t started=kernel_thread_start_priority(uke_gunyah_wdt_pet_thread,0,BASEPRI_PREEMPT,&thread);
+- if(started==KERN_SUCCESS){thread_deallocate(thread);printf("sheng bring-up Gunyah watchdog pet thread started\n");}
+- else printf("sheng bring-up Gunyah watchdog pet thread failed: %d\n",(int)started);
+- started=kernel_thread_start_priority(uke_gunyah_wdt_log_thread,0,BASEPRI_PREEMPT,&thread);
+- if(started==KERN_SUCCESS)thread_deallocate(thread);
+- else printf("sheng bring-up Gunyah watchdog log thread failed: %d\n",(int)started);
+-}
+-
+-int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+- proc_t p=process;
+- int enabled=0,error=0,fd=-1;int32_t result=0;
+- uke_gunyah_wdt_start();
+- PE_parse_boot_argn("sheng-disable-watchdogd",&enabled,sizeof(enabled));
+- if(!PE_parse_boot_argn("sheng-disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
+- int lite=0;PE_parse_boot_argn("sheng-lite",&lite,sizeof(lite));if(lite!=1)lite=0;
+- int iconservices=0;PE_parse_boot_argn("sheng-iconservices",&iconservices,sizeof(iconservices));
+- if(enabled!=1)enabled=0;
+- for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
+- int setup=0,reset=0;
+- PE_parse_boot_argn("sheng-setup",&setup,sizeof(setup));
+- PE_parse_boot_argn("sheng-data-reset",&reset,sizeof(reset));   // 2 = erase Data and show the Hello page; 1 = erase Data, Setup stays skipped
+- if(reset==2)setup=1;
+- if(setup==1 && (error=sheng_boot_setup_reset(p,scratch))) {
+-  sheng_watchdog_policy_status=error;
+-  printf("sheng setup flags reset failed: %d\n",error);
+-  return error;
+- }
+- if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
+- if(!enabled && !jobs[0] && !lite)return 0;
+- policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
+- if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
+- if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+- if(lite && !iconservices)for(const char *c=lite_icons;*c;) {if((error=append_job(&c)))return error;}
+- for(const char *c=jobs;*c;) {if((error=append_job(&c)))return error;}
+- strlcat(policy,policy_tail,sizeof(policy));
+- const char *directory="/private/var/db/com.apple.xpc.launchd";
+- const char *path="/private/var/db/com.apple.xpc.launchd/disabled.plist";
+- if((error=copyout(directory,scratch,strlen(directory)+1)))goto done;
+- struct mkdir_args md={.path=scratch,.mode=0755};
+- error=mkdir(p,&md,&result);
+- if(error && error!=EEXIST)goto done;
+- if((error=copyout(path,scratch,strlen(path)+1)))goto done;
+- // With persistent Data the previous boot's file is there: this policy is rewritten in place on every boot (it must follow the
+- // boot arguments). Symlinks are still refused (O_NOFOLLOW) and the fstat check below insists on a root-owned regular file.
+- struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=0644};
+- if((error=open(p,&op,&result)))goto done;
+- fd=result;
+- // The scratch page keeps the cache-mount environment slots at +0x400, so the policy (the lite list makes it longer than 0x200 bytes) goes
+- // out in pieces through the 0x200 bytes at +0x200.
+- for(size_t sent=0,total=strlen(policy);sent<total;) {
+-  size_t piece=total-sent<0x1f0?total-sent:0x1f0;
+-  if((error=copyout(policy+sent,scratch+0x200,piece)))goto done;
+-  struct write_args wr={.fd=fd,.cbuf=scratch+0x200,.nbyte=piece};
+-  user_ssize_t written=0;
+-  if((error=write(p,&wr,&written)))goto done;
+-  if(written!=(user_ssize_t)piece){error=EIO;goto done;}
+-  sent+=piece;
+- }
+- struct fchown_args owner={.fd=fd,.uid=0,.gid=0};
+- if((error=fchown(p,&owner,&result)))goto done;
+- struct fchmod_args mode={.fd=fd,.mode=0644};
+- if((error=fchmod(p,&mode,&result)))goto done;
+- struct fsync_args sync={.fd=fd};
+- if((error=fsync(p,&sync,&result)))goto done;
+- // Preserve the cache-mount environment slots at +0x400, +0x500, +0x600.
+- struct fstat64_args sa={.fd=fd,.ub=scratch+0x800};struct stat64 st={0};
+- if((error=sys_fstat64(p,&sa,&result)) || (error=copyin(sa.ub,&st,sizeof(st))))goto done;
+- if(st.st_uid!=0 || st.st_gid!=0 || !S_ISREG(st.st_mode) || (st.st_mode&0777)!=0644 || st.st_size!=(off_t)(strlen(policy)))error=EINVAL;
+- done:
+- if(fd>=0){struct close_args cl={.fd=fd};int e=sys_close(p,&cl,&result);if(!error)error=e;}
+- // A real empty migration marker selects the qualified modern override loader.
+- if(!error) {
+-  const char *marker="/private/var/db/com.apple.xpc.launchd/disabled.migrated";
+-  error=copyout(marker,scratch,strlen(marker)+1);
+-  if(!error) {
+-   struct open_args mark={.path=scratch,.flags=O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,.mode=0644};
+-   error=open(p,&mark,&result);
+-   if(!error){struct close_args cl={.fd=result};error=sys_close(p,&cl,&result);}
+-   else if(error==EEXIST)error=0;
+-  }
+- }
+- sheng_watchdog_policy_status=error;
+- printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);
+- return error;
+-}
+diff --git a/package/BootProgress.c b/package/BootProgress.c
+--- a/package/BootProgress.c
++++ b/package/BootProgress.c
+@@ -968,23 +968,9 @@
+     if(over_us>50000)__atomic_fetch_add(&sleep_late50,1,__ATOMIC_RELAXED);
+   }
+ }
+-// The Gunyah hypervisor keeps a virtual watchdog for this VM and allows the
+-// guest to pet it but not to disable it.  Android's gh_virt_wdt driver pets it
+-// from a timer; XNU has no such driver, so this monitor pets it every 5 s.
+-static void gunyah_wdt_pet(void) {
+-  register uint64_t x0 __asm("x0") = 0x86000007; // GH vWDOG reset/pet
+-  register uint64_t x1 __asm("x1") = 0;
+-  register uint64_t x2 __asm("x2") = 0;
+-  register uint64_t x3 __asm("x3") = 0;
+-  register uint64_t x4 __asm("x4") = 0;
+-  register uint64_t x5 __asm("x5") = 0;
+-  register uint64_t x6 __asm("x6") = 0;
+-  register uint64_t x7 __asm("x7") = 0;
+-  __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x7) : "memory");
+-}
+ static void monitor(void *arg, wait_result_t result) {
+   (void)arg;(void)result;
+-  unsigned capture_at=0,capture_attempt=~0U,named=0,last_pet=0;
++  unsigned capture_at=0,capture_attempt=~0U,named=0;
+   for (;;) {
+     __atomic_fetch_add(&thread_count,1,__ATOMIC_RELAXED);
+     boot_progress_poll();
+@@ -998,7 +984,6 @@
+       if(attempt!=capture_attempt || !capturing)capture_at=now;
+       capture_attempt=attempt;process_capture_age=capturing?now-capture_at:0;
+     }
+-    if(now-last_pet>=5){last_pet=now;gunyah_wdt_pet();}
+     refresh(seconds());
+     assert_wait_timeout((event_t)&thread_count,THREAD_UNINT,1000,NSEC_PER_MSEC);
+     thread_block(THREAD_CONTINUE_NULL);
+diff --git a/package/UkeSleep.cpp b/package/UkeSleep.cpp
+--- a/package/UkeSleep.cpp
++++ b/package/UkeSleep.cpp
+@@ -17,7 +17,6 @@
+ extern "C" bool uke_buttons_sleep_armed(void);
+ extern "C" bool uke_buttons_sleep_check(void);
+ extern "C" void uke_buttons_resume(void);
+-extern "C" void uke_gunyah_wdt_sleep_tick(void);
+ extern "C" void uke_sleep_backlight(unsigned message);
+ extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+ extern "C" bool uke_backlight_wake_pending(void) __attribute__((weak_import));
+@@ -166,7 +165,7 @@
+ 
+ const struct armcpu_sleep_poll kLidPoll = {lidPollInterval, checkLid};
+ const struct armcpu_sleep_board kBoard = {
+-    prepare, shouldWake, nullptr, &gWakeIntid, 1, uke_gunyah_wdt_sleep_tick, 10
++    prepare, shouldWake, nullptr, &gWakeIntid, 1, nullptr, 0
+ };
+ static_assert(sizeof(kBoard) == ARMCPU_SLEEP_BOARD_SIZE);
+ static_assert(sizeof(armcpu_sleep_stats) == ARMCPU_SLEEP_STATS_SIZE);
+diff --git a/package/CpuFreqProbe.cpp b/package/CpuFreqProbe.cpp
+--- a/package/CpuFreqProbe.cpp
++++ b/package/CpuFreqProbe.cpp
+@@ -613,9 +613,7 @@
+ }
+ 
+ uint32_t thermalCapPercent(int32_t mc, bool overAny) {
+-    if (mc == kThermalNone) return 100u;
+-    if (mc >= 95000) return 50u;
+-    if (mc >= 90000) return 75u - (uint32_t)(((uint64_t)(mc - 90000) * 25ull) / 5000ull);
++    if (mc == kThermalNone || mc >= 85000) return 0u;
+     return overAny ? 75u : 100u;
+ }
+ 
+diff --git a/drivers/ArmCpu/ArmCpu.cpp b/drivers/ArmCpu/ArmCpu.cpp
+--- a/drivers/ArmCpu/ArmCpu.cpp
++++ b/drivers/ArmCpu/ArmCpu.cpp
+@@ -9,6 +9,8 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include "ArmCpuSleep.h"
++#include <IOKit/IOLib.h>
++namespace d02 { static void start(); static void tick(); }
+ 
+ // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
+ // not exported to IOKit; the IRQ path calls the real kernel implementation.
+@@ -401,6 +403,7 @@
+     return nullptr;
+   }
+   memcpy (&id, reg->getBytesNoCopy (), sizeof (id));
++  if ((id & 0xffffffu)==0x200u) return nullptr;
+   if (ml_get_cpu_number (id) != ml_get_boot_cpu_number ()) {
+     unsigned smp = 0;
+     PE_parse_boot_argn ("smp", &smp, sizeof (smp));
+@@ -617,11 +620,11 @@
+     uint64_t bootMpidr;
+     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (bootMpidr));
+     armcpu_boot_mpidr = static_cast<uint32_t> (bootMpidr);
+-    if ((!skipGic && !prepareGic ()) || !IOCPU::start (provider)) { return false; }
++    if (skipGic || !prepareGic () || !IOCPU::start (provider)) panic ("D02 guard: no GIC");
+     // Platform sleep: the hook goes in only with the switch on and a PSCI conduit to turn cores off; otherwise ml_arm_sleep keeps its
+     // own path and the system keeps its sleep-disabled default.
+     unsigned sleep = 0;
+-    PE_parse_boot_argn ("platform-sleep", &sleep, sizeof (sleep));
++    // Deep sleep is unavailable while the independent deadline owns a core.
+     unsigned wakeAfter = 0;
+     PE_parse_boot_argn ("platform-sleep-wake-after", &wakeAfter, sizeof (wakeAfter));
+     gSleepWakeAfterS = wakeAfter;
+@@ -667,6 +670,7 @@
+   if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
+   armcpu_registered = 1;
+   if (!bootInitialized) { initCPU (true); }
++  d02::start();
+   registerService ();
+   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
+   drainPending ();
+@@ -875,6 +879,7 @@
+       timerTaken (core, core.wakeOpen != 0);
+       wokenBy (core, 0);
+       armcpu_irq_phase=2;
++      d02::tick();
+       rtclock_intr (0);
+       armcpu_irq_phase=3;
+     } else if ((id & 0xffffff) == 0) {
+@@ -1301,9 +1306,11 @@
+   __asm__ volatile ("dsb sy\n\tisb" ::: "memory");
+ }
+ 
++#include "D02Runtime.inc"
+ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
+ {
+   if (!secondary) { return KERN_NOT_SUPPORTED; }
++  if ((affinity & 0xffffffu)==0x200u) return KERN_NOT_SUPPORTED;
+   bool hvc = false;
+   if (!psciConduit (&hvc)) { armcpu_smp_psci_rc[logicalId] = -1001; return KERN_NOT_SUPPORTED; }
+   armcpu_smp_conduit = hvc ? 2 : 1;
+diff --git a/package/GpuPowerProbe.cpp b/package/GpuPowerProbe.cpp
+--- a/package/GpuPowerProbe.cpp
++++ b/package/GpuPowerProbe.cpp
+@@ -227,6 +227,11 @@
+ volatile uint32_t native_gpu_power_stage;
+ }
+ 
++extern "C" unsigned d02_guard_level(void);
++extern "C" bool d02_gpu_admit(void);
++extern "C" void d02_gpu_ack(unsigned);
++extern "C" void d02_gpu_quiet(bool);
++extern "C" void d02_gpu_switch(void);
+ namespace {
+ unsigned mode() {
+     static unsigned cached = ~0u;
+@@ -1821,7 +1826,7 @@
+         publishAndWrapperTest(selftest);
+         const unsigned metalMode = bootArg("gpu-metal", bootArg("sheng-gpu-metal", 0));
+         if (metalMode == 1 || metalMode == 2) publishMetal(metalMode);
+-        if (bootArg("sheng-gpu-dcvs", bootArg("gpu-dcvs", 0))) startGpuDcvs();
++        startGpuDcvs();
+     }
+ }
+ static GpuDcvsOpps gDcvsOpps;
+@@ -1847,19 +1852,24 @@
+     return (uint64_t)hi2 << 32 | lo;
+ }
+ bool gpuVote(unsigned level) {
++    const unsigned permit=d02_guard_level();
++    if (permit!=2 && level!=1) return false;
+     unsigned bw = 1;
+     level = ShengGmuPerfVote(level, &bw);
++    if (level<1 || level>3 || bw!=(level==1?1u:level+1u)) return false;
+     const uint32_t vote[3] = {1, level, bw};
+     uint32_t out[16], error = 0;
+     size_t count = 0;
++    d02_gpu_switch();
+     if (AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error) return false;
+     native_gpu_perf_vote[0] = level; native_gpu_perf_vote[1] = bw;
++    d02_gpu_ack(level);
+     return true;
+ }
+ unsigned gpuLevelFor(uint64_t mhz) { return gDcvsOpps.levelFor(mhz); }
+ void gpuDcvsThread(void *, wait_result_t) {
+     ShengGmuIo &io = gColdDevice.io;
+-    const unsigned kGpuTop = gDcvsOpps.top;
++    const unsigned kGpuTop = 3;
+     const uint32_t *kGpuMHz = gDcvsOpps.mhz;
+     unsigned floor = bootArg("sheng-gpu-dcvs-min", bootArg("gpu-dcvs-min", 3));
+     if (floor < 1) floor = 1;
+@@ -1870,11 +1880,6 @@
+     unsigned idleMs = bootArg("sheng-gpu-dcvs-idle-ms", bootArg("gpu-dcvs-idle-ms", 200));
+     if (idleMs < 80) idleMs = 80;
+     if (idleMs > 5000) idleMs = 5000;
+-    unsigned maxC = bootArg("sheng-gpu-dcvs-max-c", bootArg("gpu-dcvs-max-c", 95));
+-    if (maxC < 70) maxC = 70;
+-    if (maxC > 105) maxC = 105;
+-    const int32_t maxMc = (int32_t)maxC * 1000;
+-    const int32_t hystMc = 5000;
+     const uint64_t idleNs = (uint64_t)idleMs * 1000000ull;
+     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
+     uint32_t sel = 0;
+@@ -1890,7 +1895,6 @@
+     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[16] = {};
+     unsigned down = 0, hold = 0;
+     uint32_t thermalCaps = 0;
+-    bool thermalCooling = false;
+     unsigned span = bootArg("sheng-gpu-dcvs-span", bootArg("gpu-dcvs-span", 2));
+     if (span < 1) span = 1;
+     if (span > kGpuSpanMax) span = kGpuSpanMax;
+@@ -1921,6 +1925,25 @@
+         dcvsArmWake();
+         thread_block(THREAD_CONTINUE_NULL);
+         (void)__atomic_exchange_n(&gDcvsWakeState, DcvsRunning, __ATOMIC_ACQ_REL);
++        const unsigned policy=d02_guard_level();
++        static unsigned previousPolicy=2;
++        const bool change=previousPolicy!=policy;
++        previousPolicy=policy;
++        if (policy!=2 && (change || cur!=1)) {
++            if (!gpuVote(1)) d02_gpu_ack(0);
++            cur=1;
++            __atomic_store_n(&gDcvsCurLevel,cur,__ATOMIC_RELEASE);
++            native_gpu_dcvs[1]=cur;
++        }
++        if (!policy) {
++            const bool empty=gpuRd(A740_CP_RB_RPTR)==gpuRd(A740_CP_RB_WPTR)
++                && gpuRd(A740_RBBM_STATUS)==1 && gpuBusyTicks()==lastBusy;
++            if (empty) d02_gpu_quiet(true);
++            else d02_gpu_quiet(false);
++            lastBusy=gpuBusyTicks();
++            idle=false;
++            continue;
++        }
+         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
+         uint64_t ns = 0;
+         absolutetime_to_nanoseconds(t - lastT, &ns);
+@@ -2011,20 +2034,9 @@
+         int32_t gpuMc = (-2147483647 - 1);
+         if (&native_thermal_now) gpuMc = __atomic_load_n(&native_thermal_now[4], __ATOMIC_RELAXED);
+         unsigned effTop = kGpuTop;
+-        if (gpuMc != (-2147483647 - 1)) {
+-            if (gpuMc >= maxMc) thermalCooling = true;
+-            else if (gpuMc <= maxMc - hystMc) thermalCooling = false;
+-            if (thermalCooling) {
+-                effTop = floor < kGpuTop ? floor + 1 : floor;
+-            } else if (gpuMc > maxMc - hystMc) {
+-                const int32_t over = gpuMc - (maxMc - hystMc);
+-                const unsigned spanLvl = kGpuTop > floor ? (kGpuTop - floor) : 0u;
+-                const unsigned drop = (unsigned)(((int64_t)over * spanLvl) / hystMc);
+-                effTop = drop < spanLvl ? (kGpuTop - drop) : floor;
+-            }
+-            if (want > effTop) { want = effTop; ++thermalCaps; }
+-        }
+-        if (want < floor) {want = floor; reason = 7;}
++        if (want < floor) want=floor;
++        if (d02_guard_level()!=2) effTop=1;
++        if (want>effTop) {want=effTop; ++thermalCaps; reason=7;}
+         if (producerPending) {
+             native_gpu_display_dcvs[1] = native_gpu_display_dcvs[1] + 1;
+             if (cur == kGpuTop) native_gpu_display_dcvs[2] = native_gpu_display_dcvs[2] + 1;
+@@ -2072,12 +2084,16 @@
+     }
+ }
+ void startGpuDcvs() {
+-    if (!gDcvsOpps.load(gStartup)) {IOLog("UKE DCVS: invalid GMU OPP table; governor not started\n"); return;}
++    if (!gDcvsOpps.load(gStartup) || gDcvsOpps.top<3 ||
++        gDcvsOpps.mhz[1]!=255 || gDcvsOpps.mhz[2]!=353 || gDcvsOpps.mhz[3]!=500) {
++        d02_gpu_ack(0); return;
++    }
+     IOLog("UKE DCVS: levels=%u floor=%uMHz top=%uMHz boot-level=%u\n", gDcvsOpps.top,
+           gDcvsOpps.mhz[gDcvsOpps.clamp(bootArg("sheng-gpu-dcvs-min", bootArg("gpu-dcvs-min", 3)))],
+           gDcvsOpps.mhz[gDcvsOpps.top], native_gpu_perf_vote[0]);
+     thread_t thread = nullptr;
+     if (kernel_thread_start(gpuDcvsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
++    else d02_gpu_ack(0);
+ }
+ void heartbeat();
+ volatile bool gHeartbeatThread;
+@@ -2161,10 +2177,6 @@
+             }
+         }
+         if (diagLog && !(t % 30)) logGpuClock();
+-        if (t && !(t % 10) && !native_gpu_dcvs[0]) {
+-            const uint32_t again = native_gpu_revote_now();
+-            if (diagLog && !(t % 60)) IOLog("UKE GPU: revote %x\n", again);
+-        }
+         if (diagLog && !(t % 10))
+             IOLog("UKE MEM: free=%u wire=%u active=%u inactive=%u\n",
+                   &vm_page_free_count ? vm_page_free_count : 0,
+@@ -2250,13 +2262,15 @@
+     g[3] = rd(ShengGmuCore, kGxStatus);
+     // a6xx_gmu_set_initial_freq -> a6xx_hfi_set_freq: {ack_type 1 (blocking), freq index, bw index}.
+     // The generated tables (build/sheng-gmu/ShengGmuVotesSource.h) start with a dummy level 0; index 1 is the lowest real
+-    // level (255 MHz / 2.1 GB/s), which is where bring-up ran. The compositor needs the top levels: 9 = 950 MHz and
+-    // 6 = 16.5 GB/s (the display alone reads 3.28 GB/s at 120 Hz).
+-    const uint32_t vote[3] = {1, 9, 6};
++    // Initial and hot votes are always the stock lowest OPP.
++    const uint32_t vote[3] = {1, 1, 1};
+     uint32_t out[16], error = 0;
+     size_t count = 0;
++    if (!d02_guard_level()) {d02_gpu_ack(0);return;}
++    d02_gpu_switch();
+     g[0] = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error);
+     g[1] = error;
++    d02_gpu_ack((g[0] || error) ? 0 : vote[1]);
+     if (!g[0] && !error) {
+         native_gpu_perf_vote[0] = vote[1];
+         native_gpu_perf_vote[1] = vote[2];
+@@ -2492,6 +2506,7 @@
+     if (!PE_parse_boot_argn("gpu-power", &mode, sizeof mode)) PE_parse_boot_argn("sheng-gpu-power", &mode, sizeof mode);
+     if (mode > 9) mode = 9;
+     IOSleep(10000);
++    if (d02_guard_level()!=2) { thread_terminate(current_thread()); return; }
+     native_gpu_power_stage = 1;
+     unsigned have = 0;
+     for (unsigned w = 0; w < 5; ++w) {
+@@ -2524,16 +2539,8 @@
+     return gpuRd(A740_CP_RB_RPTR) == gpuRd(A740_CP_RB_WPTR);
+ }
+ 
+-// Hold the top GPU level. The bring-up sends one blocking GX_BW_PERF_VOTE; the GMU firmware's own governor moves the level
+-// between frames, and a burst of compositing then starts at whatever level it chose. Repeating the same vote on the
+-// heartbeat (as sheng's DCVS does with its activity vote) keeps the top level while the display is busy.
+-extern "C" uint32_t native_gpu_revote_now(void) {
+-    static const uint32_t vote[3] = {1, 9, 6};
+-    uint32_t out[16], error = 0;
+-    size_t count = 0;
+-    const uint32_t status = AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 200, hfiWait, out, 16, &count, &error);
+-    return status ? 0 : (error ? 0x80000000u | error : 1u);
+-}
++// No periodic re-vote, including before the governor starts.
++extern "C" uint32_t native_gpu_revote_now(void) {return 0;}
+ 
+ extern "C" void sheng_gpu_power_probe(void) {
+     unsigned mode = 0;
+diff --git a/drivers/Adreno740/NativeAdrenoRing.cpp b/drivers/Adreno740/NativeAdrenoRing.cpp
+--- a/drivers/Adreno740/NativeAdrenoRing.cpp
++++ b/drivers/Adreno740/NativeAdrenoRing.cpp
+@@ -3,6 +3,7 @@
+ #include "AdrenoPM4.h"
+ #include "NativeAdrenoPreempt.h"
+ #include <IOKit/IOLib.h>
++extern "C" unsigned d02_guard_level(void);
+ 
+ /* Values are taken from the pinned Linux source, not guessed:
+  * drivers/gpu/drm/msm/registers/adreno/a6xx.xml (register offsets), and
+@@ -115,6 +116,7 @@
+ IOReturn NativeAdrenoRing::writeWptr(uint32_t value)
+ {
+     native_adreno_wptr_fence[0]=native_adreno_wptr_fence[0]+1;
++    if(!d02_guard_level())return poison();
+     if(io_.write32(io_.cookie,RingWptr,value))return poison();
+     if(!io_.fence_status)return kIOReturnSuccess;
+     uint32_t status=0;
+@@ -131,6 +133,7 @@
+         }
+         native_adreno_wptr_fence[2]=native_adreno_wptr_fence[2]+1;
+         (void)io_.fence_status(io_.fence_cookie,1,&status);
++        if(!d02_guard_level())return poison();
+         if(io_.write32(io_.cookie,RingWptr,value))return poison();
+     }
+ }
+diff --git a/drivers/Adreno740/NativeAdrenoSubmit.cpp b/drivers/Adreno740/NativeAdrenoSubmit.cpp
+--- a/drivers/Adreno740/NativeAdrenoSubmit.cpp
++++ b/drivers/Adreno740/NativeAdrenoSubmit.cpp
+@@ -1089,6 +1089,7 @@
+ {
+     return submit(vm,buffers,count,queue,fence,clock,false,nullptr,0,manifest);
+ }
++extern "C" bool d02_gpu_admit(void);
+ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,
+     uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock,
+     bool scoped_imports,const NativeAdrenoSubmitImport *imports,size_t import_count,
+@@ -1096,6 +1097,7 @@
+ {
+     const bool is_ws=next_is_ws_;next_is_ws_=false;
+     if(!fence)return kIOReturnBadArgument;*fence=0;
++    if(!d02_gpu_admit())return kIOReturnNotReady;
+     if(!vm)vm=vm_;
+     NativeAdrenoVm *const vm_=vm;   /* this submission's VM: every vm_ below is the job's own */
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+diff --git a/drivers/ArmCpu/D02Guard.h b/drivers/ArmCpu/D02Guard.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/ArmCpu/D02Guard.h
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// All thresholds are inclusive. Units: architected timer ticks, 0.1 C.
++namespace d02 {
++using U = unsigned;
++using T = unsigned long long;
++enum Reason : U { Ready=0, Arm=1, Clock=2, Scheduled=3, CpuHot=4,
++    GpuOff=5, Invalid=6, Late=7, VoteFailed=8, Conflict=9 };
++constexpr T Hz=19200000ull, Plan=1800*Hz, Bite=2100*Hz;
++constexpr T Pulse=Hz/10, OneStep=Hz/50, GroupStep=Hz/500;
++constexpr T limit(T age){return age<60*Hz?3*Hz:Hz/2;}
++constexpr U CpuMask=65535, GpuMask=15u<<16;
++constexpr U Core=0x200, All=(1u<<20)-1;
++struct Scan {
++    bool zero=false;
++    U seen=0, cpu=0, gpu=0;
++    // 0..12 TM0 1..13, 13..15 TM1 1..3, 16..19 TM1 8..11
++    static constexpr U tm(U i){return i>=13;}
++    static constexpr U slot(U i){return i<13?i+1:i<16?i-12:i-8;}
++    void add(U i,U v){
++        if(i>=20 || !(v&(1u<<21)))return;
++        U t=v&4095u;
++        if(!t){zero=true;return;}
++        if(t>=2048)return;
++        seen|=1u<<i;
++        U &max=i<16?cpu:gpu;
++        if(t>max)max=t;
++    }
++};
++struct State {
++    T start=0,last=0,limitAt=0;
++    bool low=false,off=false;
++    T offAt=0,loss[22]={};
++    U prior=0;
++    bool missing(U seen,T gap){
++        U mask=All & ~seen;
++        if(!(seen&CpuMask))mask|=1u<<20;
++        if(!(seen&GpuMask))mask|=1u<<21;
++        for(U i=0;i<22;i++){
++            T step=i<20?OneStep:GroupStep;
++            if(!(mask&prior&(1u<<i)))loss[i]=0;
++            else loss[i]+=gap<step?gap:step;
++            if(loss[i]>=(i<20?5*Hz:Hz/2))return true;
++        }
++        prior=mask;
++        return false;
++    }
++    Reason reason=Ready;
++    Reason stop(Reason r){if(reason==Ready)reason=r;return reason;}
++    Reason check(T now,const Scan &s,T duration,bool running,bool lowAck,bool quiet=false){
++        if(reason!=Ready)return reason;
++        if(now<start || now<last)return stop(Clock);
++        if(s.cpu>=850 || s.gpu>=850)return stop(CpuHot);
++
++        if(now-start>=Plan)return stop(Scheduled);
++        if(now-last>=limit(last-start))return stop(Late);
++        if(duration>now-last)return stop(Clock);
++        if(s.zero || missing(s.seen,now-last))return stop(Invalid);
++        if(!off && s.gpu>=700){off=true;offAt=now;}
++        if(off){
++            if(running && !quiet && now-offAt>=Pulse)return stop(GpuOff);
++            last=now;
++            return Ready;
++        }
++        if(!low && s.gpu>=650){low=true;limitAt=now;}
++        if(low && running && !lowAck && now-limitAt>=Pulse)return stop(VoteFailed);
++        last=now;
++        return Ready;
++    }
++};
++inline U cap(U level,bool low){return low && level>1?1:level;}
++inline bool expired(T now,T start){return now<start || now-start>=Bite;}
++}
+diff --git a/drivers/ArmCpu/D02Runtime.inc b/drivers/ArmCpu/D02Runtime.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/ArmCpu/D02Runtime.inc
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: MIT
++// Included once, in ArmCpu.cpp after cleanToMemory and psciCall.
++#include "D02Guard.h"
++#include "D02Bite.inc"
++namespace d02 {
++struct alignas(128) Ticket { T due; volatile T ack; };
++static Ticket ticket;
++static State state;
++static volatile U level,active,confirmed,stopped,reading,quiet;
++static volatile T lastTick;
++static volatile U *tm[2];
++static OSSharedPtr<IOMemoryMap> maps[2];
++extern "C" { volatile U d02_evidence[8]; } // reason, cpu, gpu, valid, count, guard, voted, vote count
++
++[[noreturn]] static void halt(U why){
++    __atomic_store_n(&stopped,why,__ATOMIC_RELEASE);
++    __atomic_store_n(&level,0u,__ATOMIC_RELEASE);
++    d02_evidence[0]=why;
++    __asm__ volatile("dsb sy" ::: "memory");
++    // Do not wait for console, I/O, userland or the GPU to drain.
++    (void)psciCall(false,0x84000008ULL,0,0,0);
++    for(;;)(void)psciCall(false,0x84000009ULL,0,0,0);
++}
++static void sample(){
++    const T t=counter();
++    Scan s;
++
++    for(U i=0;i<20;++i){
++        for(U attempt=0;attempt<3 && !(s.seen&(1u<<i)) && !s.zero;++attempt)
++            s.add(i,tm[Scan::tm(i)][0xa0/4+Scan::slot(i)]);
++        if(s.cpu>=850 || s.gpu>=850)break;
++    }
++    const T now=counter();
++    d02_evidence[1]=s.cpu; d02_evidence[2]=s.gpu;d02_evidence[3]=s.seen;
++    const bool wasLow=state.low,wasOff=state.off;
++    Reason reason=state.check(now,s,now-t,__atomic_load_n(&active,__ATOMIC_ACQUIRE)!=0,
++                             __atomic_load_n(&confirmed,__ATOMIC_ACQUIRE)==1,
++                             __atomic_load_n(&quiet,__ATOMIC_ACQUIRE)!=0);
++    if(reason!=Ready)halt(reason);
++    if((!wasLow && state.low) || (!wasOff && state.off)){
++        __atomic_store_n(&confirmed,0u,__ATOMIC_RELEASE);
++        __atomic_store_n(&quiet,0u,__ATOMIC_RELEASE);
++    }
++    __atomic_store_n(&lastTick,now,__ATOMIC_RELEASE);
++    __atomic_store_n(&level,state.off?0u:(state.low?1u:2u),__ATOMIC_RELEASE);
++    __atomic_store_n(&reading,(!(s.seen&CpuMask)||!(s.seen&GpuMask))?1u:0u,__ATOMIC_RELEASE);
++    d02_evidence[4]=d02_evidence[4]+1;
++    if(!wasOff && state.off)IOLog("D02 H GPU submissions OFF gpu=%u\n",s.gpu);
++    if(!wasLow && state.low)IOLog("D02 H cap=1 gpu=%u\n",s.gpu);
++}
++static void poll(void *,wait_result_t){
++    for(;;){sample();IOSleep(state.prior>>20?1:10);}
++}
++static void start(){
++    bool hvc=false;
++    if((armcpu_boot_mpidr&0xffffffu)==Core || ticket.due || gCounterHz!=Hz || !psciConduit(&hvc) || hvc)halt(Arm);
++    const T t=counter();
++    if(!t || t>~T(0)-Bite)halt(Clock);
++    state.start=state.last=t;
++    __atomic_store_n(&lastTick,t,__ATOMIC_RELEASE);
++    ticket.due=t+Bite;
++    const auto entry=ml_static_vtop(reinterpret_cast<vm_offset_t>(&d02_bite_entry));
++    const auto data=ml_static_vtop(reinterpret_cast<vm_offset_t>(&ticket));
++    if(!entry || (entry&255) || !data || (data&127))halt(Arm);
++    cleanToMemory(&ticket,sizeof ticket);
++    cleanToMemory(reinterpret_cast<const void *>(&d02_bite_entry),128);
++    if(psciCall(false,0xc4000003ULL,Core,entry,data)!=0)halt(Arm);
++    T ack=0;
++    do {
++        __asm__ volatile("dc ivac,%0\n\tdsb sy" :: "r"(&ticket):"memory");
++        ack=ticket.ack;
++        if(counter()-t>=Pulse)halt(Arm);
++    }while(!ack);
++    if(ack<t || ack>counter() || ticket.due!=t+Bite)halt(Clock);
++    d02_evidence[5]=Core;
++    for(U i=0;i<2;++i){
++        OSSharedPtr<IOMemoryDescriptor> m(IOMemoryDescriptor::withPhysicalAddress(
++                0xc228000ull+i*4096ull,4096,kIODirectionInOut),OSNoRetain);
++        if(!m)halt(Invalid);
++        maps[i]=OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere|kIOMapInhibitCache|kIOMapReadOnly),OSNoRetain);
++        if(!maps[i] || !maps[i]->getVirtualAddress())halt(Invalid);
++        tm[i]=reinterpret_cast<volatile U *>(maps[i]->getVirtualAddress());
++    }
++    sample();
++    thread_t thread=nullptr;
++    if(kernel_thread_start(poll,nullptr,&thread)!=KERN_SUCCESS)halt(Arm);
++    thread_deallocate(thread);
++    IOLog("D02 H armed core=200 start=%llu ack=%llu due=%llu hz=19200000 plan=1800 bite=2100 cpu=850 gpu=650/700\n",t,ack,ticket.due);
++}
++static void tick(){
++    if(!__atomic_load_n(&lastTick,__ATOMIC_ACQUIRE))return;
++    const T last=__atomic_load_n(&lastTick,__ATOMIC_ACQUIRE);
++    const T now=counter();
++    if(now<last || now<state.start)halt(Clock);
++    if(now-state.start>=Plan)halt(Scheduled);
++    if(now-last>=limit(last-state.start) && last==__atomic_load_n(&lastTick,__ATOMIC_ACQUIRE))halt(Late);
++}
++}
++extern "C" unsigned d02_guard_level(void){
++    d02::tick();
++    if(__atomic_load_n(&d02::stopped,__ATOMIC_ACQUIRE))return 0;
++    return __atomic_load_n(&d02::level,__ATOMIC_ACQUIRE);
++}
++extern "C" void d02_gpu_switch(void){
++    __atomic_store_n(&d02::active,1u,__ATOMIC_RELEASE);
++    __atomic_store_n(&d02::confirmed,0u,__ATOMIC_RELEASE);
++    __atomic_store_n(&d02::quiet,0u,__ATOMIC_RELEASE);
++}
++extern "C" void d02_gpu_quiet(bool idle){
++    __atomic_store_n(&d02::quiet,idle?1u:0u,__ATOMIC_RELEASE);
++}
++extern "C" bool d02_gpu_admit(void){
++    const unsigned l=d02_guard_level();
++    if(!l || __atomic_load_n(&d02::reading,__ATOMIC_ACQUIRE))return false;
++    __atomic_store_n(&d02::active,1u,__ATOMIC_RELEASE);
++    return l>1 || __atomic_load_n(&d02::confirmed,__ATOMIC_ACQUIRE)==1;
++}
++extern "C" void d02_gpu_ack(unsigned actual){
++    __atomic_store_n(&d02::active,1u,__ATOMIC_RELEASE);
++    __atomic_store_n(&d02::confirmed,actual,__ATOMIC_RELEASE);
++    d02::d02_evidence[6]=actual;
++    d02::d02_evidence[7]=d02::d02_evidence[7]+1;
++    if(!actual)d02::halt(d02::VoteFailed);
++}
+diff --git a/drivers/ArmCpu/D02Bite.inc b/drivers/ArmCpu/D02Bite.inc
+new file mode 100644
+--- /dev/null
++++ b/drivers/ArmCpu/D02Bite.inc
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: MIT
++// Arm64 Mach-O. One aligned, physically contiguous, pinned text fragment.
++// CPU_ON context points to an isolated cache line. No stack, MMU or XNU calls.
++// Keep deadline exclusively in x19 after the one load. Never poll a mailbox.
++extern "C" void d02_bite_entry(void);
++__asm__(
++".text\n"
++".p2align 8\n"
++".globl _d02_bite_entry\n"
++"_d02_bite_entry:\n"
++"msr daifset,#15\n"
++"ldr x19,[x0]\n"
++"mrs x1,mpidr_el1\n"
++"and x1,x1,#0xffffff\n"
++"cmp x1,#0x200\n"
++"b.ne 3f\n"
++"mrs x2,cntvct_el0\n"
++"str x2,[x0,#8]\n"
++"dsb sy\n"
++"1: isb\n"
++"mrs x3,cntvct_el0\n"
++"cmp x3,x2\n"
++"b.lo 3f\n"
++"cmp x3,x19\n"
++"b.hs 3f\n"
++"yield\n"
++"b 1b\n"
++"3: mov w0,#9\n"
++"movk w0,#0x8400,lsl #16\n"
++"mov x1,#0\nmov x2,#0\nmov x3,#0\n"
++"smc #0\n"
++"b 3b\n");

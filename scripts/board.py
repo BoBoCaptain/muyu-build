@@ -7,9 +7,11 @@ def require(test):
 
 def adapt(src):
     original=tomllib.loads(src)['payload']
-    require(original['adt']['owned_memory_size']=='0x200000000')
+    require(original['adt']['owned_memory_size']=='0x100000000')
     args=original['kernel_args']
-    require(all(args.count(s)==1 for s in ['touch=0','backlight=1','disable-watchdogd=1','native-source-storage=0','native-ufs-root=0','data-persist=0']))
+    require(all(args.count(s)==1 for s in ['touch=4','backlight=0','edge-prime-cpu=6','native-source-storage=0','native-ufs-root=0','data-persist=0']))
+    require('disable-watchdogd=1' not in args and 'uke-stall-off=1' not in args)
+    require(original['adt']['cpu_regs']=='0,0x100,0x300,0x400,0x500,0x600,0x700')
     remove={'disable-watchdogd','-no_slto_panic','uke-stall-off','no-lc','cs-lazy','pmgr','aks','aks-sls'}
     force={'touch':'4','backlight':'0','adsp':'0','ethernet':'0','uke-wifi':'0','bluetooth':'0','keyboard':'0','native-source-storage':'0','native-ufs-root':'0','data-persist':'0','log':'0','sheng-log':'0'}
     filtered=[]

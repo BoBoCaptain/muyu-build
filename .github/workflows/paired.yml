@@ -10,8 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26]
-        variant: [stock, d02]
+        runner: [macos-26, macos-26-intel]
+        variant: [d02]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     steps:

@@ -1,0 +1,124 @@
+--- a/board.toml
++++ b/board.toml
+@@ -45,3 +45,2 @@
+   # selected kernel-stage component, so the two lines move together.
+-  "ShengUfs",
+   # ShengHidInput is absent for a different reason than ShengUfs ever was: build-sheng-hid-input.py
+@@ -64,3 +63,2 @@
+   "XnuPrelink", "DarwinBoot", "VerifiedRoot", "AirNir", "AdrenoPM4", "AdrenoFirmware", "ArmSmmu4K",
+-  "Ath12kWifi",
+ ]
+@@ -213,4 +211,2 @@
+ trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+-bluetooth_tool = "scripts/build-bluetooth-userspace.py"
+-bluetooth_target = "macos27"
+ enabled = false
+@@ -269,3 +265,2 @@
+   # driver that is in the kernel.
+-  "component:ShengUfs",
+   # The source runtime itself, the way the official boards run it: UniXNU-sheng's [kernel] archives name
+@@ -285,4 +280,2 @@
+   # The source runtime carries its own bindings; nothing here asks for the unverified ones any more.
+-  "component:RamBlock",
+-  "component:VirtioMmioBlock",
+   "component:VirtioMmioConsole",
+@@ -345,3 +338,2 @@
+   # enables the worker thread at boot.
+-  "build-qca-bluetooth.py",
+   # libUkeUfsLog.a (package/UfsLog.cpp + package/UfsLogKernel.c): the freestanding UFS transport that
+@@ -580,3 +572,3 @@
+ # exporter (Driver/AdvancedLogDxe) has no way in. payload.py:243 emits the entry only when this is set.
+-tools = true
++tools = false
+ # Which entry the countdown picks. "tools" reaches Tools -> Advanced Logger (the QR log exporter) on a
+@@ -643,4 +635,2 @@
+   "aks-sls=3",
+-  "no-lc=1",
+-  "cs-lazy=1",
+   "pmgr=2",
+@@ -657,3 +647,3 @@
+   "keyboard=0",
+-  "adsp=2",  # muyu silent speaker probe (no playback service or microphone)
++  "adsp=0", "battery=0", "audio=0", "charge=0", "wifi=0", "bt=0",
+ ]
+--- a/configs/muyu-macos_defconfig
++++ b/configs/muyu-macos_defconfig
+@@ -99,3 +99,3 @@
+ # (vr_open against the 544-byte signed header, table from the "<window>.vroot" userdata object).
+-CONFIG_XNU_BRINGUP_OWNER_CACHE=y
++CONFIG_XNU_BRINGUP_OWNER_CACHE=n
+ # CONFIG_XNU_NATIVE_AES is not set   # sheng (iPadOS 26/27) never sets it either: SoftwareAES
+@@ -248,3 +248,3 @@
+ # cannot survive -- and why every window read back as zero (bt96).
+-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/software-aes/libSoftwareAES.a -Wl,-force_load,{tree}/build/qcom-dwc3/libQcomDwc3.a -Wl,-force_load,{tree}/build/qca-bluetooth/libQcaBluetooth.a"
++CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/software-aes/libSoftwareAES.a -Wl,-force_load,{tree}/build/qcom-dwc3/libQcomDwc3.a"
+ # The source storage runtime and where its root-policy tables travel. These keys are the official ones —
+--- a/scripts/build-macos27-legacy-display.py
++++ b/scripts/build-macos27-legacy-display.py
+@@ -620,3 +620,3 @@
+                  '-DNATIVE_HID_SOURCE_API=1', '-Wno-unused-private-field', '-Wno-deprecated-declarations'))
+-    kb_enabled = (KITS / 'KeyboardCover.cpp').is_file() and (KITS / 'KeyboardProbe.cpp').is_file()
++    kb_enabled = False
+     hid_objects = [HID_OUT / 'NativeHidInput.o']
+@@ -778,3 +778,3 @@
+         remoteproc = device_kit
+-if (KITS / 'AdspProbe.cpp').is_file() and (remoteproc / 'Sm7675RemoteProc.cpp').is_file():
++if False:  # D02 offline profile
+     BATT_OUT = OUT / 'adsp-battery'
+@@ -843,3 +843,3 @@
+ wifi_module = ROOT / 'drivers/Ath12kWifi'
+-if (KITS / 'WifiProbe.cpp').is_file() and (ROOT / 'scripts/build-ath12k-wifi.py').is_file():
++if False:  # D02 offline profile
+     WIFI_OUT = OUT / 'wcn7850-wifi'
+@@ -872,3 +872,3 @@
+ bt_module = ROOT / 'drivers/QcaBluetooth'
+-if (KITS / 'BluetoothProbe.cpp').is_file() and (bt_module / 'include/qbt.h').is_file():
++if False:  # D02 offline profile
+     BT_OUT = OUT / 'qca-bluetooth'
+--- a/package/LegacyDisplayProbe.cpp
++++ b/package/LegacyDisplayProbe.cpp
+@@ -666,6 +666,2 @@
+     // archives are wired in; the declarations above remain weak so enabling them is a two-line change.
+-    if (sheng_adsp_probe) sheng_adsp_probe();
+-    if (sheng_battery_probe) sheng_battery_probe();
+-    if (uke_wpss_probe) uke_wpss_probe();
+-    if (sheng_wifi_probe) sheng_wifi_probe();
+     if (uke_usb_probe) uke_usb_probe();
+@@ -674,3 +670,2 @@
+     if (sheng_thermal_level_probe) sheng_thermal_level_probe();
+-    if (uke_keyboard_probe) uke_keyboard_probe();
+     if (sheng_backlight_probe) sheng_backlight_probe();
+@@ -678,4 +673,2 @@
+     if (uke_gunyah_probe) uke_gunyah_probe();
+-    if (uke_bluetooth_probe) uke_bluetooth_probe();
+-    if (uke_audio_probe) uke_audio_probe();
+     if (uke_video_probe) uke_video_probe();
+--- a/package/UkeLastLog.c
++++ b/package/UkeLastLog.c
+@@ -59,5 +59,4 @@
+ // for the same reason.
+-#if defined(UKE_SOURCE_STORAGE_LOG) && !defined(UKE_LOG_USERDATA)
+-#define UKE_LOG_USERDATA 1
+-#endif
++#undef UKE_LOG_USERDATA
++#define UKE_LOG_USERDATA 0
+ // The source-storage build compiles this file as libShengUfs.a's writer (build-sheng-source-storage.py),
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -763,8 +763,10 @@
+   fi
+-  if [ "${XNU_NATIVE_UFS:-0}" = 1 ]; then
+-    UFS_ARCHIVE=$ROOT/build/sheng-ufs/libShengUfs.a
+-    test -f "$UFS_ARCHIVE"
+-    KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES -Wl,-force_load,$UFS_ARCHIVE"
+-    KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $UFS_ARCHIVE"
+-  fi
++  if [ "${XNU_NATIVE_UFS:-0}" != 0 ] || [ "${XNU_NATIVE_VIRTIO_BLOCK:-0}" != 0 ] || [ "${XNU_LOG_USERDATA:-0}" != 0 ] || [ "${XNU_SOURCE_STORAGE:-0}" != 1 ]; then
++    echo "D02 RAM-only configuration required" >&2
++    exit 1
++  fi
++  RAM_SOURCE=$ROOT/build/sheng-source-storage/libShengSourceStorage.a
++  test -f "$RAM_SOURCE" || exit 1
++  KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES -Wl,-force_load,$RAM_SOURCE"
++  KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $RAM_SOURCE"
+   if [ "${XNU_NATIVE_ADRENO:-0}" = 1 ]; then

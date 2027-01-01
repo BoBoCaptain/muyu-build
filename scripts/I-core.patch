@@ -1,0 +1,42 @@
+--- a/package/UniXNUPkg/Library/UniXNULib/Inject.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Inject.c
+@@ -580,18 +580,3 @@
+ {
+-  EFI_STATUS   Status;
+-  EFI_STATUS   Result;
+-  UINTN        Index;
+-  UNIXNU_VARIABLE  *Var;
+-
+-  Result = EFI_SUCCESS;
+-  for (Index = 0; Index < Entry->VariableCount; Index++) {
+-    Var    = &Entry->Variables[Index];
+-    Status = gRT->SetVariable (Var->Name, &Var->Guid, Var->Attributes, Var->DataSize, Var->Data);
+-    UniXNULog ("variable %g:%s (%u bytes): %r", &Var->Guid, Var->Name, (UINT32)Var->DataSize, Status);
+-    if (EFI_ERROR (Status)) {
+-      Result = Status;
+-    }
+-  }
+-
+-  return Result;
+-}
++  return Entry->VariableCount ? EFI_UNSUPPORTED : EFI_SUCCESS;
++}
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -677,8 +677,10 @@
+   fi
+-  if [ "${XNU_NATIVE_UFS:-0}" = 1 ]; then
+-    UFS_ARCHIVE=$ROOT/build/sheng-ufs/libShengUfs.a
+-    test -f "$UFS_ARCHIVE"
+-    KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES -Wl,-force_load,$UFS_ARCHIVE"
+-    KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $UFS_ARCHIVE"
+-  fi
++  if [ "${XNU_NATIVE_UFS:-0}" != 0 ] || [ "${XNU_NATIVE_VIRTIO_BLOCK:-0}" != 0 ] || [ "${XNU_LOG_USERDATA:-0}" != 0 ] || [ "${XNU_SOURCE_STORAGE:-0}" != 1 ]; then
++    echo "D02 RAM-only configuration required" >&2
++    exit 1
++  fi
++  RAM_SOURCE=$ROOT/build/sheng-source-storage/libShengSourceStorage.a
++  test -f "$RAM_SOURCE" || exit 1
++  KERNEL_EXTRA_ARCHIVES="$KERNEL_EXTRA_ARCHIVES -Wl,-force_load,$RAM_SOURCE"
++  KERNEL_ARCHIVE_DEPENDENCIES="$KERNEL_ARCHIVE_DEPENDENCIES $RAM_SOURCE"
+   if [ "${XNU_NATIVE_ADRENO:-0}" = 1 ]; then

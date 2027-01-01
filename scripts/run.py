@@ -76,6 +76,38 @@ git -C {directory} checkout -q --detach {rev}
 test "$(git -C {directory} rev-parse HEAD)" = "{rev}"
 """
 
+def integrate(core,board):
+    import tomllib
+    scripts=ROOT/'scripts'
+    for name in ('01-board.patch','03-touch.patch','02-H-guard.patch','04-gpu-empty.patch'):
+        print('BEGIN',name,flush=True)
+        for flags in (['--check'],[]):
+            subprocess.run(['git','-C',str(board),'apply',*flags,str(scripts/name)],check=True)
+        print('END',name,'exit=0',flush=True)
+    for owner in ('I','D'):
+        print('BEGIN',owner,flush=True)
+        for folder,kind in [(core,'core'),(board,'device')]:
+            patch=scripts/(owner+'-'+kind+'.patch')
+            for flags in (['--check'],[]):
+                subprocess.run(['git','-C',str(folder),'apply',*flags,str(patch)],check=True)
+        print('END',owner,'exit=0',flush=True)
+    for name in ('D02Read.c','D02Read.h'):
+        dst=board/'package'/name
+        check(not dst.exists() and not dst.is_symlink())
+        shutil.copyfile(scripts/name,dst)
+    spec=tomllib.loads((board/'board.toml').read_text(encoding='utf8'))
+    payload=spec['payload']
+    for flag in ('muyu-ro-root=1','native-source-storage=0','native-ufs-root=0','data-persist=0','log=0','sheng-log=0'):
+        check(payload['kernel_args'].count(flag)==1)
+    check(payload['adt']['persistent_data'] is False)
+    conf=(board/'configs/muyu-macos_defconfig').read_text(encoding='utf8').splitlines()
+    for cfg in ('CONFIG_XNU_NATIVE_UFS=n','CONFIG_XNU_SOURCE_STORAGE=y','CONFIG_XNU_BOOT_LOG=n'):
+        check(conf.count(cfg)==1)
+    code=(board/'scripts/build-macos27-legacy-display.py').read_text(encoding='utf8')
+    check("if (KITS / 'AdspProbe.cpp').is_file()" not in code)
+    compile(code,'display','exec')
+    compile((core/'scripts/build-sheng-source-storage.py').read_text(encoding='utf8'),'storage','exec')
+
 def build(work,env,variant):
     core=work/'UniXNU'
     board=work/'UniXNU-uke'
@@ -142,14 +174,6 @@ def build(work,env,variant):
     if not linux: run('verify-tools',191,199)
     run('soc',203,218)
     run('clang-compatibility',238,269)
-    if variant=='d02':
-        env['MUYU_TOUCH_PANEL']='tm'
-        step('board','python3 -I -B "'+str(ROOT/'scripts/board.py')+'" board.toml',board)
-        step('contract-adjusted','python3 scripts/check-core-contract.py --core ../UniXNU --defconfig muyu-macos_defconfig',board)
-        patch=ROOT/'scripts/04-gpu-empty.patch'
-        check(digest(patch)=='ac7f7680136ea894c139b8772d982c0038c2278693a3aae829c2c3b962df09c5')
-        step('gpu-empty',f'git apply --check "{patch}" && git apply "{patch}"',board)
-        step('touch-test','xcrun clang -std=c11 -O2 NvtTouchCore.c Test/touch-core.c -o ../../touch-test && ../../touch-test',board/'drivers/NativeNovatekTouch')
     if core_ok:
         run('references',274,276,core)
         if linux:
@@ -179,6 +203,15 @@ def build(work,env,variant):
                         env[k]=v
         refresh()
         if bs and env.get('UKE_BS_DIR'):
+            if variant=='d02':
+                print('BEGIN storage',flush=True)
+                integrate(core,board)
+                print('END storage exit=0',flush=True)
+                env['MUYU_TOUCH_PANEL']='tm'
+                step('board','python3 -I -B "'+str(ROOT/'scripts/board.py')+'" board.toml',board)
+                env.pop('MUYU_TOUCH_PANEL')
+                step('contract-adjusted','python3 scripts/check-core-contract.py --core ../UniXNU --defconfig muyu-macos_defconfig',board)
+                step('touch-test','xcrun clang -std=c11 -O2 NvtTouchCore.c Test/touch-core.c -o ../../touch-test && ../../touch-test',board/'drivers/NativeNovatekTouch')
             stage=run('target',314,361,core)
             refresh()
             if stage and env.get('UKE_OUT_DIR'):
@@ -237,6 +270,9 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except Exception:
+    except Exception as exc:
+        import traceback
+        for row in traceback.format_exception_only(type(exc),exc)[-50:]:
+            print('> '+clean(row.strip()),flush=True)
         print('pipeline exit=1')
         sys.exit('Stopped. No artifact authorized.')

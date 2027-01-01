@@ -1,0 +1,30 @@
+diff --git a/board.toml b/board.toml
+--- a/board.toml
++++ b/board.toml
+@@ -638,5 +638,5 @@
+   "vsync=120",
+   "ethernet=1",
+   "buttons=1",
+-  "backlight=1",
++  "backlight=0",
+   "aks=1",
+@@ -646,3 +646,2 @@
+   "pmgr=2",
+-  "disable-watchdogd=1",
+   "native-source-storage=0",
+@@ -696,4 +695,6 @@
+   "0xc8000000:0x02000000",   # GPU GMU Pool
+   "0xd0000000:0x00010000",   # UkeAudioProbe fixed ADSP DMA buffer
++  "0xe3940000:0x01ac0000",   # D02 inherited splash head
+   "0xe5400000:0x01040000",   # Display Reserved (splash_region) tail
++  "0x9e2004000:0x1dffc000",  # D02 unverified high tail
+ ]
+@@ -701,7 +702,7 @@
+ loader_inputs = true                  # DarwinBoot fills darwinboot-loader-inputs so outside-bs=1 safely excludes the payload disk.
+                                       # Enabled after the uke_mark panic fix: the merged DarwinBoot only reserves the window head and
+                                       # relies on this table; without it XNU can allocate over the pram/mark/payload windows and freeze
+                                       # minutes into a boot (bt128). The old loader reserved the whole window, so bt126 did not need it.
+-owned_memory_size = "0x200000000"     # 8 GiB high DRAM window (verified on 12 GB Xiaomi Pad 7 Pro / muyu)
++owned_memory_size = "0x100000000"     # D02: 4 GiB request. Check final DarwinBoot placement.
+                                       # Ladder if DarwinBoot reports Out of Resources or the VM misbehaves:
+                                       # 0xC0000000 (3 GiB) -> 0x80000000 (2 GiB). 12 GB reference used 4.75 GiB.
