@@ -37,6 +37,13 @@ int main(){
     assert(off.check(1,read(849,700),0,true,false)==Ready && off.off);
     assert(off.check(1+Pulse,read(),0,true,false,true)==Ready && off.off);
     assert(off.check(2+Pulse,read(850),0,true,false,true)==CpuHot);
+    State resumed;
+    assert(resumed.check(1,read(400,700),0,true,true,false)==Ready);
+    assert(resumed.check(2,read(),0,true,true,true)==Ready);
+    assert(resumed.check(Pulse+1,read(),0,true,true,false)==GpuOff);
+    State changed;
+    assert(changed.check(1,read(400,650),0,true,true)==Ready);
+    assert(changed.check(Pulse+1,read(),0,true,false)==VoteFailed);
     State low;
     assert(low.check(1,read(849,650),0,true,false)==Ready && low.low);
     assert(low.check(Pulse,read(),0,true,false)==Ready && low.low);

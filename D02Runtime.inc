@@ -37,6 +37,10 @@ static void sample(){
                              __atomic_load_n(&confirmed,__ATOMIC_ACQUIRE)==1,
                              __atomic_load_n(&quiet,__ATOMIC_ACQUIRE)!=0);
     if(reason!=Ready)halt(reason);
+    if((!wasLow && state.low) || (!wasOff && state.off)){
+        __atomic_store_n(&confirmed,0u,__ATOMIC_RELEASE);
+        __atomic_store_n(&quiet,0u,__ATOMIC_RELEASE);
+    }
     __atomic_store_n(&lastTick,now,__ATOMIC_RELEASE);
     __atomic_store_n(&level,state.off?0u:(state.low?1u:2u),__ATOMIC_RELEASE);
     __atomic_store_n(&reading,(!(s.seen&CpuMask)||!(s.seen&GpuMask))?1u:0u,__ATOMIC_RELEASE);
@@ -53,6 +57,7 @@ static void start(){
     const T t=counter();
     if(!t || t>~T(0)-Bite)halt(Clock);
     state.start=state.last=t;
+    __atomic_store_n(&lastTick,t,__ATOMIC_RELEASE);
     ticket.due=t+Bite;
     const auto entry=ml_static_vtop(reinterpret_cast<vm_offset_t>(&d02_bite_entry));
     const auto data=ml_static_vtop(reinterpret_cast<vm_offset_t>(&ticket));
@@ -95,6 +100,11 @@ extern "C" unsigned d02_guard_level(void){
     d02::tick();
     if(__atomic_load_n(&d02::stopped,__ATOMIC_ACQUIRE))return 0;
     return __atomic_load_n(&d02::level,__ATOMIC_ACQUIRE);
+}
+extern "C" void d02_gpu_switch(void){
+    __atomic_store_n(&d02::active,1u,__ATOMIC_RELEASE);
+    __atomic_store_n(&d02::confirmed,0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&d02::quiet,0u,__ATOMIC_RELEASE);
 }
 extern "C" void d02_gpu_quiet(bool idle){
     __atomic_store_n(&d02::quiet,idle?1u:0u,__ATOMIC_RELEASE);
