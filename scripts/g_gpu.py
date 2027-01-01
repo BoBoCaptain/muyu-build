@@ -5,13 +5,13 @@ DEVICE="83e837f353f249105f61619ca2f64ceee3ff79dd"
 MESA="85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TREE="b72ff1eb2138026ed6aba524770899faabf7d7c8"
 MIRROR="https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa"
-TRANSLATOR="555b13d57e09bff70996a88cff64f1275256d5cf"
+TRANSLATOR="87a869f7fc4b73265d4812c40d8cccb6a83c7b17"
 PINS={
  ".":("yym108/UniXNU","bc3205393ccc6815a19c00a9d4c866a9aa9d5114"),
  ".cache/muyu":("yym108/UniXNU-muyu",DEVICE),
  "drivers/AdrenoMetal":("UniXNU/AdrenoMetal","a4f768f65f08cd7c1b1e33588a1d600774641049"),
  "kits/AdrenoPM4":("UniXNU/AdrenoPM4","282606b528b2595bc4274ea7490b62b323f35a5f"),
- ".cache/gpu-reference/metal2vulkan":("steelbrain/metal2vulkan",TRANSLATOR),
+ ".cache/gpu-reference/metal2vulkan":("UniXNU/metal2vulkan",TRANSLATOR),
  ".cache/mesa-work":(MIRROR,MESA)}
 NAME="NativeAdrenoMetal"
 FILES={"Contents/MacOS/"+NAME,"Contents/MacOS/libvulkan_freedreno.dylib",
@@ -65,6 +65,34 @@ def board_headers():
     abi=Path("drivers/Adreno740/NativeAdrenoABI.h")
     need(hashlib.sha256(abi.read_bytes()).hexdigest()=="472d8e5ec9dc8029954a6c74a565bc1d48ecfafec506cbf1a3e4f4334a1ac687","ABI mismatch")
     print("stage: paired ABI verified",flush=True)
+def bridge_text(text,series):
+    need(len(series)==14 and all(x.startswith("%04d-"%i) and x.endswith(".patch") for i,x in enumerate(series,1)),"patch series mismatch")
+    a=text.index("PATCHES = [")
+    b=text.index("def git_tree(",a)
+    need("0040-unixnu-runtime-on-development-555b13d5.patch" in text[a:b],"bridge anchor mismatch")
+    text=text[:a]+"PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / n for n in "+repr(series)+"]\n\n"+text[b:]
+    for anchor,change in (
+        ("current = git_tree(['add', '-A'])","if states[-1] != 'bc325ab89dbc22fcd76acf113a61eb5cbe10057a': raise SystemExit('runtime tree mismatch')\ncurrent = git_tree(['add', '-A'])"),
+        ("manifest = out / 'Cargo.toml'","ycbcr = out / 'ycbcr_convert.air'\nassemble_fixture(ROOT / 'drivers/AdrenoMetal/shaders/ycbcr_convert.ll', ycbcr)\nmanifest = out / 'Cargo.toml'"),
+        ("env = dict(os.environ, NMB_RUNTIME_ID=", "env = dict(os.environ, NMB_COMPONENT_ID='"+PINS["drivers/AdrenoMetal"][1]+"', NMB_YCBCR_AIR=str(ycbcr), NMB_RUNTIME_ID=")):
+        need(text.count(anchor)==1,"bridge source drift")
+        text=text.replace(anchor,change)
+    return text
+def pair_runtime():
+    root=Path("drivers/AdrenoMetal")
+    need(TRANSLATOR in (root/"README.md").read_text(encoding="utf-8"),"frontend pin")
+    meta=Path("scripts/data/gpu-metal-vulkan-inputs.json")
+    spec=json.loads(meta.read_bytes())
+    need(spec["translator"]["commit"]=="555b13d57e09bff70996a88cff64f1275256d5cf","original translator mismatch")
+    tx=Path(".cache/gpu-reference/metal2vulkan")
+    files={"README.md":"3a55bba6073a8e4f04aae8f9d5af3c0b6d52ca424c44614c63bd969fc411ca37",
+           "Cargo.toml":"090d2566d14917532391d8b3c614825d4a38b4b8f86ec7bd0877072faadfccbd"}
+    for f,sha in files.items(): need(hashlib.sha256((tx/f).read_bytes()).hexdigest()==sha,"translator mismatch")
+    spec["translator"]=dict(repository="https://github.com/UniXNU/metal2vulkan",commit=TRANSLATOR,files=files)
+    meta.write_text(json.dumps(spec,indent=2)+"\n")
+    series=sorted(f.name for f in (root/"bridge/patches").glob("*.patch"))
+    p=Path("scripts/build-adreno-metal-bridge.py")
+    p.write_text(bridge_text(p.read_text(encoding="utf-8"),series))
 def prepare():
     mesa=Path(".cache/mesa-work")
     pins=Path("scripts/data/adreno-compiler-inputs.json")
@@ -150,6 +178,7 @@ def main():
         checkout(Path(folder),repo if repo==MIRROR else "https://github.com/"+repo+".git",sha)
     need(not Path(".cache/firmware").exists(),"unexpected firmware directory")
     board_headers()
+    pair_runtime()
     print("stage: Mesa patches",flush=True)
     prepare()
     print("stage: plugin",flush=True)
