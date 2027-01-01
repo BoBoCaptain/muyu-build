@@ -43,36 +43,51 @@ def seal(work, age, recipient, output):
     output.parent.mkdir(exist_ok=False)
     shutil.copyfile(tmp, output)
 
-def summary(work):
+def diagnostic(line):
     import re
-    labels = ('git','not allowed','unknown option','unknown argument','not found','no such file',
-        'missing','failed to apply','patch failed','cannot apply','patch does not apply',
-        'undefined symbols','fatal error','requires','no rule','refused','unsupported',
-        'unexpected','permission denied','not a git repository','availability','cmake error',
-        'no space','not installed','not supported','bad interpreter','no module','dirty',
-        'unrecognized','no matches','malformed','not available','must be','no target',
-        'already exists','submodule','is required','failed','missing required','not valid')
-    for p in [work/'trace',*(work/'UniXNU/out').glob('**/logs/kernel*.log')]:
-        if not p.is_file() or p.is_symlink():
-            continue
-        with p.open('rb') as f:
-            f.seek(max(0,p.stat().st_size-200000))
-            lines = f.read().decode(errors='ignore').splitlines()
-        print('trace type', int(p.name=='trace'), 'size',p.stat().st_size)
-        for line in lines[-24:]:
-            low=line.lower()
-            tags=[tag for tag in labels if tag in low]
-            numbers=re.findall(r'(?:line |\.sh:|\.py:|\.c:|\.h:)(\d{1,5})\b',low)
-            tools=[name for name in ('git','xnu','clang','unifdef','libdispatch','make','ninja','linker','xcode','python','cmake','patch','arm64','https','sdk','toolchain','kernel','prelink','availability','dyld','driverkit','trustcache','libplatform','bootstrap','corecrypto') if name in low]
-            if tags or numbers or 'error' in low:
-                print('diagnostic',tags,tools,numbers[:4])
+    if len(line)>4000 or not line.isascii() or any(ord(c)<32 for c in line):
+        return None
+    if re.fullmatch(r'(BEGIN [a-z0-9_-]+|END [a-z0-9_-]+ exit=\d+)',line):
+        return line
+    # No source excerpts, commands, environment, GitHub directives or free-form stdout.
+    line=line.strip()
+    m=re.match(r"^(?:[^ \t]+:\d+(?::\d+)?: |(?:clang(?:\+\+)?|ld|make(?:\[\d+\])?|git|bash|python3?|unixnu|cmake|ninja|patch|xcrun|sh): )?(?:fatal error:|error:|fatal:|warning:|exception:|[A-Za-z]+Error:|CMake Error|Undefined symbols|ld: |make(?:\[\d+\])?: \*\*\*|ninja: |unixnu: |patch: |[A-Za-z0-9_./-]+\.sh: line \d+: )",line,re.I)
+    if not m or re.search(r'(?i)secret|password|authorization|gh[pousr]_|github[_]pat_|age1pq|token|credential|private.key|::[a-z-]+::|\|',line):
+        return None
+    line=re.sub(r'(?i)https?://\S+|\S+@\S+|[A-Za-z]:\\\S+|(?:[^\s/:]+/)*[^\s/:]*/[^\s:]+','[path]',line)
+    line=re.sub(r'(?i)\b(?:runner|[a-z][0-9]{7,})\b','[account]',line)
+    line=re.sub(r'(?i)\b[0-9a-f]{24,}\b','[id]',line)
+    if re.search(r'(?i)user(?:name)?[= :]|account[= :]|[\\/]|@|[{};#]',line):
+        return None
+    return 'tool: '+line[:350]
+
+def report(stream,limit):
+    count=0
+    for line in stream:
+        msg=diagnostic(line.decode('utf-8','replace').rstrip('\r\n'))
+        if msg and (count<limit or not msg.startswith('tool:')):
+            print(msg,flush=True)
+            count+=int(msg.startswith('tool:'))
+
+def build(work,env):
+    with subprocess.Popen(['/bin/bash',ROOT/'scripts/build.sh',work],env=env,
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT) as proc:
+        report(proc.stdout,60)
+        code=proc.wait()
+    print('build exit='+str(code),flush=True)
+    if code:
+        for p in (work/'UniXNU/out').glob('**/logs/*.log'):
+            if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(work.resolve()):
+                with p.open('rb') as f:
+                    report(f,12)
+        raise RuntimeError('compile')
 
 def main():
     check(sys.platform == 'darwin' and os.uname().machine == 'arm64')
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         tool = work / 'tool.tar.gz'
-        print('age verification', flush=True)
+        print('BEGIN age-verification', flush=True)
         quiet(['curl','-fsSL','--proto','=https','--proto-redir','=https','--retry','2',
                'https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz','-o',tool])
         check(digest(tool) == MAC_AGE)
@@ -83,25 +98,19 @@ def main():
             shutil.copyfileobj(t.extractfile(member),f)
         age.chmod(0o700)
         env = {k:os.environ[k] for k in ('PATH','HOME','LANG','TMPDIR','DEVELOPER_DIR') if k in os.environ}
-        print('bootstrap', flush=True)
+        print('END age-verification exit=0',flush=True)
+        build(work,env)
+        print('BEGIN encrypt',flush=True)
         try:
-            with (work/'trace').open('xb') as f:
-                subprocess.run(['/bin/bash', ROOT/'scripts/build.sh',work],env=env,
-                               stdout=f,stderr=subprocess.STDOUT,check=True)
-        except subprocess.CalledProcessError:
-            summary(work)
+            seal(work,age,ROOT/'recipient.txt',ROOT/'sealed/bootstrap.tar.age')
+        except Exception:
+            print('END encrypt exit=1')
             raise
-        finally:
-            phase = work/'phase'
-            if phase.is_file() and not phase.is_symlink() and phase.stat().st_size < 32:
-                stage = phase.read_text().strip()
-                if stage in ('tools','sources','dependencies','compile'):
-                    print('last stage:',stage,flush=True)
-        print('encrypt',flush=True)
-        seal(work,age,ROOT/'recipient.txt',ROOT/'sealed/bootstrap.tar.age')
+        print('END encrypt exit=0')
 
 if __name__ == '__main__':
     try:
         main()
     except Exception:
+        print('pipeline exit=1')
         sys.exit('Stopped. No artifact authorized.')
