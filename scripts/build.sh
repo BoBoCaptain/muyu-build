@@ -57,9 +57,14 @@ test "${#x[@]}" = 1
 a=ac9718fb1af618d5ce8678d0dc6e8a58f252216f
 b=aca3beaa3dfbd42498b42c5e5ce20a938e6554e5
 test "$(git -C "$x" rev-parse HEAD)" = "$a"
-git -C "$x" fetch --depth=1 --no-tags origin "$b"
+c=2c2f96dc2b9a4408a43d3150ae9c105355ca3daa
+git -C "$x" fetch --depth=1 --no-tags origin "$b" "$c"
+git -C "$x" tag -f xnu-10063.121.3 "$c"
 git -C "$x" tag -f xnu-12377.121.6 "$a"
 git -C "$x" tag -f xnu-8796.101.5 "$b"
+for pair in xnu-10063.121.3:$c xnu-12377.121.6:$a xnu-8796.101.5:$b; do
+  test "$(git -C "$x" rev-parse "${pair%:*}^{commit}")" = "${pair#*:}"
+done
 phase compile
 export GIT_ALLOW_PROTOCOL=file
 ./unixnu build kernel --skip-prelink -D ../UniXNU-uke
