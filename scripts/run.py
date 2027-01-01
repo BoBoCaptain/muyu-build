@@ -43,54 +43,142 @@ def seal(work, age, recipient, output):
     output.parent.mkdir(exist_ok=False)
     shutil.copyfile(tmp, output)
 
-def diagnostic(line):
-    import re
-    if len(line)>4000 or not line.isascii() or any(ord(c)<32 for c in line):
-        return None
-    if re.fullmatch(r'(BEGIN [a-z0-9_-]+|END [a-z0-9_-]+ exit=\d+)',line):
-        return line
-    # No source excerpts, commands, environment, GitHub directives or free-form stdout.
-    line=line.strip()
-    m=re.match(r"^(?:[^ \t]+:\d+(?::\d+)?: |(?:clang(?:\+\+)?|ld|make(?:\[\d+\])?|git|bash|python3?|unixnu|cmake|ninja|patch|xcrun|sh): )?(?:fatal error:|error:|fatal:|warning:|exception:|[A-Za-z]+Error:|CMake Error|Undefined symbols|ld: |make(?:\[\d+\])?: \*\*\*|ninja: |unixnu: |patch: |[A-Za-z0-9_./-]+\.sh: line \d+: )",line,re.I)
-    if not m or re.search(r'(?i)secret|password|authorization|gh[pousr]_|github[_]pat_|age1pq|token|credential|private.key|::[a-z-]+::|\|',line):
-        return None
-    line=re.sub(r'(?i)https?://\S+|\S+@\S+|[A-Za-z]:\\\S+|(?:[^\s/:]+/)*[^\s/:]*/[^\s:]+','[path]',line)
-    line=re.sub(r'(?i)\b(?:runner|[a-z][0-9]{7,})\b','[account]',line)
-    line=re.sub(r'(?i)\b[0-9a-f]{24,}\b','[id]',line)
-    if re.search(r'(?i)user(?:name)?[= :]|account[= :]|[\\/]|@|[{};#]',line):
-        return None
-    return 'tool: '+line[:350]
+# Use the reviewed run blocks from yym108/UniXNU-muyu at the pinned revision.
+import re
+from collections import deque
+DEVICE='83e837f353f249105f61619ca2f64ceee3ff79dd'
+CORE='daafee36c6f16d3d0734cf403170e074755ea6cb'
+CI='2c22383c7149f72e6b4a5eba5b8cac9539d7f8b0e7e39df0173ea4bf107371f3'
+def block(lines,start,end):
+    body=[]
+    for row in lines[start-1:end]:
+        if not row.strip() or row.lstrip().startswith('#') or row.strip()=='set -x':
+            continue
+        check(row.startswith('          '))
+        body.append(row[10:])
+    code='\n'.join(body).replace('${{ env.UKE_DEFCONFIG }}','muyu-macos_defconfig').replace('${{ env.UKE_SKIP_PRELINK }}','false')
+    check('${{' not in code)
+    return code+'\n'
 
-def report(stream,limit):
-    count=0
-    for line in stream:
-        msg=diagnostic(line.decode('utf-8','replace').rstrip('\r\n'))
-        if msg and (count<limit or not msg.startswith('tool:')):
-            print(msg,flush=True)
-            count+=int(msg.startswith('tool:'))
+def clean(line):
+    line=re.sub(r'(?i)(?:https?://)[^/\s@]+@','https://[redacted]@',line)
+    line=re.sub(r'(?i)(github\.com[/:]|/(?:Users|home)/)[^/\s]+',r'\1[account]',line)
+    line=re.sub(r'(?i)\b[\w.+-]+@[\w.-]+|\b(?:runner|yym108|TongHuaQWQ|Allenwdk)\b','[account]',line)
+    line=re.sub(r'(?i)(?:gh[pousr]_|github[_]pat_)[\w-]+','[redacted]',line)
+    line=re.sub(r'(?i)(?:authorization|password|token|signature|secret|bearer|x-amz-|[?])[^\n]*','[redacted]',line)
+    return line.replace('\x1b','').rstrip()
 
-def build(work,env):
-    with subprocess.Popen(['/bin/bash',ROOT/'scripts/build.sh',work],env=env,
-                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT) as proc:
-        report(proc.stdout,60)
-        code=proc.wait()
-    print('build exit='+str(code),flush=True)
-    if code:
-        for p in (work/'UniXNU/out').glob('**/logs/*.log'):
-            if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(work.resolve()):
-                with p.open('rb') as f:
-                    report(f,12)
-        raise RuntimeError('compile')
+def fetch(project,rev,directory):
+    return f"""git init -q {directory}
+git -C {directory} remote add origin https://github.com/{project}.git
+git -C {directory} fetch -q --depth=1 origin {rev}
+git -C {directory} checkout -q --detach {rev}
+test "$(git -C {directory} rev-parse HEAD)" = "{rev}"
+"""
+
+def build(work,env,variant):
+    core=work/'UniXNU'
+    board=work/'UniXNU-uke'
+    meta=work/'vars'
+    paths=work/'paths'
+    env.update(GITHUB_ENV=str(meta),GITHUB_PATH=str(paths),GIT_TERMINAL_PROMPT='0',
+               HOMEBREW_NO_AUTO_UPDATE='1',HOMEBREW_NO_INSTALL_CLEANUP='1',
+               UKE_DEFCONFIG='muyu-macos_defconfig',UKE_SKIP_PRELINK='false')
+    binpath=work/'bin'
+    binpath.mkdir()
+    (binpath/'python3').symlink_to(sys.executable)
+    env['PATH']=str(binpath)+':'+env['PATH']
+    failures=[]
+    def step(name,cmd,cwd=work,optional=False,make=False):
+        print('BEGIN',name,flush=True)
+        log=deque(maxlen=50)
+        rc=1
+        try:
+            with subprocess.Popen(['/bin/bash','-e','-c',cmd],cwd=cwd,
+                    env=dict(env,**({'MAKEFLAGS':'-k'} if make else {})),
+                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT) as proc:
+                for raw in proc.stdout:
+                    line=raw.decode('utf-8','replace').rstrip()
+                    if line and not re.match(r'^\s*(?:\d+\s*\||\||\^)',line):
+                        log.append(line)
+                rc=proc.wait()
+        except OSError as exc:
+            log.append(str(exc))
+        print('END',name,'exit='+str(rc),flush=True)
+        if rc:
+            for row in log:
+                print('> '+clean(row),flush=True)
+            if not optional:
+                failures.append(name)
+        return rc==0
+    print('device',DEVICE,'core',CORE,flush=True)
+    device_ok=step('device',fetch('yym108/UniXNU-muyu',DEVICE,'UniXNU-uke'))
+    core_ok=step('core',fetch('TongHuaQWQ/UniXNU',CORE,'UniXNU'))
+    source=board/'.github/workflows/build-kernel-min.yml'
+    check(device_ok and digest(source)==CI)
+    lines=source.read_text().splitlines()
+    def run(name,start,end,cwd=work,**kw):
+        return step(name,block(lines,start,end),cwd,**kw)
+    run('environment',101,106,optional=True)
+    step('contract','python3 scripts/check-core-contract.py --core ../UniXNU',board)
+    step('patch-copies','python3 scripts/check-patch-copies.py',board)
+    run('component-checks',148,150,board,optional=True)
+    run('tools',162,172)
+    if paths.exists():
+        env['PATH']=':'.join(paths.read_text().splitlines()[::-1])+':'+env['PATH']
+    run('wifi-sources',185,185)
+    run('wifi-prepare',186,186)
+    run('bluetooth-prepare',187,187)
+    run('verify-tools',191,199)
+    run('soc',203,218)
+    run('clang-compatibility',238,269)
+    if variant=='d02':
+        env['MUYU_TOUCH_PANEL']='tm'
+        step('board','python3 -I -B "'+str(ROOT/'scripts/board.py')+'" board.toml',board)
+        step('touch-test','xcrun clang -std=c11 -O2 NvtTouchCore.c Test/touch-core.c -o ../../touch-test && ../../touch-test',board/'drivers/NativeNovatekTouch')
+    if core_ok:
+        run('references',274,276,core)
+        run('ipsw',281,282,core)
+        bs=run('bootstrap',297,309,core,make=True)
+        def refresh():
+            if meta.exists():
+                for line in meta.read_text().splitlines():
+                    k,_,v=line.partition('=')
+                    if k in ('UKE_BS_DIR','UKE_OUT_DIR') and Path(v).resolve().is_relative_to(core.resolve()):
+                        env[k]=v
+        refresh()
+        if bs and env.get('UKE_BS_DIR'):
+            stage=run('target',314,361,core)
+            refresh()
+            if stage and env.get('UKE_OUT_DIR'):
+                run('link-prelink',465,479,core,make=True)
+                refresh()
+        else:
+            step('target-check','./unixnu defconfig muyu-macos_defconfig -D ../UniXNU-uke',core)
+            step('tree-check','./unixnu tree -D ../UniXNU-uke',core)
+    for folder in sorted(work.rglob('.git')):
+        rel=folder.parent.relative_to(work)
+        sha=subprocess.run(['git','-C',str(folder.parent),'rev-parse','HEAD'],capture_output=True,text=True,env=env).stdout.strip()
+        if re.fullmatch('[0-9a-f]{40}',sha):
+            print('revision',clean(str(rel)),sha)
+    if failures:
+        print('failed steps:',', '.join(failures),flush=True)
+    check(not failures and 'UKE_OUT_DIR' in env)
+    kernel=Path(env['UKE_OUT_DIR'])/'kernel/kernel.macho'
+    check(kernel.resolve().is_relative_to(core.resolve()) and not kernel.is_symlink())
+    check(step('architecture','xcrun lipo -verify_arch arm64 kernel.macho',kernel.parent))
+    shutil.copyfile(kernel,work/'kernel.macho')
 
 def main():
-    check(sys.platform == 'darwin' and os.uname().machine == 'arm64')
+    check(sys.platform=='darwin' and sys.argv[1] in ('stock','d02'))
+    host={'arm64':'arm64','x86_64':'amd64'}[os.uname().machine]
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         tool = work / 'tool.tar.gz'
         print('BEGIN age-verification', flush=True)
         quiet(['curl','-fsSL','--proto','=https','--proto-redir','=https','--retry','2',
-               'https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-arm64.tar.gz','-o',tool])
-        check(digest(tool) == MAC_AGE)
+               f'https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-{host}.tar.gz','-o',tool])
+        check(digest(tool) == (MAC_AGE if host=='arm64' else '1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade'))
         age = work / 'age-cli'
         with tarfile.open(tool) as t, age.open('xb') as f:
             member = t.getmember('age/age')
@@ -99,10 +187,10 @@ def main():
         age.chmod(0o700)
         env = {k:os.environ[k] for k in ('PATH','HOME','LANG','TMPDIR','DEVELOPER_DIR') if k in os.environ}
         print('END age-verification exit=0',flush=True)
-        build(work,env)
+        build(work,env,sys.argv[1])
         print('BEGIN encrypt',flush=True)
         try:
-            seal(work,age,ROOT/'recipient.txt',ROOT/'sealed/bootstrap.tar.age')
+            seal(work,age,ROOT/'recipient.txt',ROOT/'sealed/kernel.tar.age')
         except Exception:
             print('END encrypt exit=1')
             raise
