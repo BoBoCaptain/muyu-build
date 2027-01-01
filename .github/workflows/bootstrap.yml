@@ -1,0 +1,22 @@
+name: E D02 UEFI
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'BoBoCaptain/muyu-build' && github.ref == 'refs/heads/upstream-E'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Compile public ARM64 firmware sources
+        run: bash build.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: E-D02-UEFI
+          path: product/
+          if-no-files-found: error
+          retention-days: 1
