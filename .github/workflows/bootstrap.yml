@@ -1,33 +1,37 @@
-name: MUYU full kernel
+name: MUYU G GPU addon
 'on':
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: upstream-G-addon
+  cancel-in-progress: false
 jobs:
-  kernel:
-    name: ${{ matrix.runner }} / ${{ matrix.variant }}
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'BoBoCaptain/muyu-build' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
+  gpu:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'BoBoCaptain/muyu-build' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/upstream-G'
     strategy:
       fail-fast: false
       matrix:
         runner: [macos-26, macos-26-intel]
-        variant: [stock, d02]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           fetch-depth: 1
           show-progress: false
-      - name: Full build and seal
-        run: bash scripts/build.sh "${{ matrix.variant }}"
-      - name: Publish only encrypted kernel
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Compile and seal GPU addon
+        run: python3 -B -I scripts/g_job.py
+      - name: Encrypted GPU component only
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: sealed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.runner }}-${{ matrix.variant }}
-          path: sealed/kernel.tar.age
-          compression-level: 0
+          name: sealed-gpu-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.runner }}
+          path: sealed/gpu.tar.age
           if-no-files-found: error
+          compression-level: 0
           retention-days: 1
