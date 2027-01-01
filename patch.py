@@ -21,7 +21,10 @@ dsc=pkg/'uke.dsc'
 dsc.write_text(dsc.read_text().replace('[PcdsFixedAtBuild]','[PcdsFixedAtBuild]\n  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable|TRUE',1))
 edit(Path('x/package/UniXNUPkg/Library/UniXNULib/Inject.c'),[(581,596,'EFI_STATUS','  return Entry->VariableCount==0 ? EFI_SUCCESS : EFI_UNSUPPORTED;')])
 # Preserve firmware-owned low ranges. No free re-discovery in DXE.
+edit(Path('x/package/UniXNUPkg/Library/UniXNULib/Main.c'),[(67,70,'//',''),(197,197,'SetWatchdogTimer','')])
 edit(pkg/'Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.c',[
+(492,493,'Destination','''    CONST UINT64 Destination=0xA8020000ULL;
+    CONST UINT64 Capacity=0x0A000000ULL;'''),
 (60,290,'STATIC',''),(404,430,'inline',''),(529,529,'PublishBlock:',''),
 (554,589,'//',''),(599,600,'Scm0',''),(603,608,'UkeScmCall',''),
 (633,633,'AddMemory','')])
@@ -30,6 +33,15 @@ edit(pkg/'Library/MemoryMapLib/MemoryMapLib.c',[
 (259,259,'0x1000000000ULL','          (Base >= 0x880000000ULL && End <= 0xA00000000ULL))) { return; }'),
 (265,265,'HighBankBytes', '''  if (HighBankBytes < 0x100000000ULL) { return; }
 '''),
+(293,293,'Inputs[2]', '''  Inputs[2]=(UKE_RAM_RANGE){0xA8020000ULL,0xB2020000ULL};
+  // Keep the previous parked-CPU guard clear, even during decompression.
+  if (Inputs[0].Base<0xA8020000ULL && Inputs[0].End>0xA8000000ULL) { return; }
+  if (Inputs[0].Base<Inputs[1].End && Inputs[1].Base<Inputs[0].End) { return; }
+  BOOLEAN TargetOk=FALSE;
+  for (UINTN J=0; J<FreeCount; J++) {
+    if (Free[J].Base<=Inputs[2].Base && Free[J].End>=Inputs[2].End) { TargetOk=TRUE; }
+  }
+  if (!TargetOk) { return; }'''),
 (296,296,'0x1000000000ULL','          (Inputs[I].Base >= 0x8C0000000ULL && Inputs[I].End <= 0x9E2004000ULL))) { return; }'),
 (301,300,'for (UINTN I', '''  // Check the actual free list after firmware, FDT and initrd exclusions.
   CONST UINT64 O[8]={0x880000000ULL,0x2FB00000ULL,0x9C2004000ULL,0x20000000ULL,0x8B0000000ULL,0x9500000ULL,0xE7000000ULL,0x07008000ULL};
@@ -97,8 +109,24 @@ edit(driver/'DarwinBoot.c',[
 (990,989,'mImage =','''  EFI_PHYSICAL_ADDRESS Start=D02_FIRST;
   Status=gBS->AllocatePages(AllocateAddress,EfiLoaderCode,EFI_SIZE_TO_PAGES(D02_SIZE+BLOCK_SIZE),&Start);
   if (EFI_ERROR(Status) || Start!=D02_FIRST) { DiagDraw(L"D02 STOP EARLY RESERVE",1); D02Stop(L"RESERVE"); }
+  EFI_MEMORY_DESCRIPTOR *EarlyMap=NULL;
+  UINTN EarlyCap=0, EarlySize=0, EarlyKey=0, EarlyStep=0;
+  Status=GetMap(&EarlyMap,&EarlyCap,&EarlySize,&EarlyKey,&EarlyStep);
+  if (EFI_ERROR(Status) || !D02Covered(EarlyMap,EarlySize,EarlyStep,Start,D02_SIZE+BLOCK_SIZE,EfiLoaderCode) ||
+      !D02Owns(EarlyMap,EarlySize,EarlyStep,Start,D02_SIZE)) {
+    DiagDraw(L"D02 STOP EARLY MAP",1); D02Stop(L"EARLY MAP");
+  }
+  FreePool(EarlyMap);
   Print(L"D02 RESERVED %lx + %lx\\n",Start,(UINT64)(D02_SIZE+BLOCK_SIZE));
-  DiagDraw(L"D02 RESERVED 8C0000000 + 100200000",1);'''),
+  DiagDraw(L"D02 RESERVED 8C0000000 + 100200000",1);
+  for (UINTN K=0; K<4; K++) {
+    CHAR16 Info[100];
+    UnicodeSPrint(Info,sizeof(Info),L"D02 D%u %lx + %lx",(UINT32)K,D02Overlay[2*K],D02Overlay[2*K+1]);
+    Print(L"%s\\n",Info);
+    DiagDraw(Info,2+K);
+  }
+  // D02_PROBE_POINT
+  '''),
 (785,785,'WindowSize == 0','  if (WindowSize != D02_SIZE) { DiagDraw(L"D02 STOP ADT SIZE",0); CpuDeadLoop(); for (;;) {} }'),
 (848,848,'EFI_ERROR','''  if (EFI_ERROR(Status) || !D02Window(Address,WindowSize)) {
     DiagDraw(L"D02 STOP WINDOW",9); CpuDeadLoop(); for (;;) {}

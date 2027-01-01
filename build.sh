@@ -44,15 +44,23 @@ echo BaseTools
 make -C "$EDK_TOOLS_PATH/Source/C" -j4 >base.log 2>&1 || report base.log
 echo UEFI
 cd u
+compile_fd(){
 build -p Platforms/Xiaomi/ukePkg/uke.dsc -a AARCH64 -b DEBUG -t CLANGPDB -n 4 \
  -D FD_BASE=0xa7100000 -D FD_SIZE=0x300000 -D FD_BLOCKS=768 -D ENABLE_SECUREBOOT=1 \
  -D DEVICE_MODEL=uke -D MEMORY_PROTECTION=TRUE -D SHIP_MODE=FALSE -D BUILDID_STRING=uke-research >../build.log 2>&1 || report ../build.log
+}
+compile_fd
 cd ..
 fv=u/Build/ukePkg/DEBUG_CLANGPDB/FV
 test "$(stat -c %s "$fv/SILICIUM_UEFI.fd")" = 3145728
 find "$fv/Ffs" -iname '*DarwinBoot*' | grep -qi DarwinBoot
 if find "$fv/Ffs" -mindepth 1 -maxdepth 1 -printf '%f\n' | grep -Ei 'UfsDxe|60FB166A-7362-441E-8CB2-7A59BC5BDDA4|UsbMassStorage|PartitionDxe|SdccDxe|UsbMsdDxe'; then exit 1; fi
 cp "$fv/SILICIUM_UEFI.fd" product/
+sed -i 's@// D02_PROBE_POINT@DiagDraw(L"D02 PROBE OK STOP",7); D02Stop(L"PROBE OK");@' db/DarwinBootPkg/Driver/DarwinBoot.c
+cd u
+compile_fd
+cd ..
+cp "$fv/SILICIUM_UEFI.fd" product/PROBE.fd
 clang --target=aarch64-none-elf -c -DFD_BASE=0xa7100000 -DFD_SIZE=0x300000 -DREQUIRES_KERNEL_HEADER=1 u/BootShim/BootShim.S -o shim.o
 llvm-objcopy -O binary shim.o product/shim.bin
 dtc -q -I dts -O dtb -i soc/dts -o product/muyu.dtb dev/dts/muyu.dts
@@ -65,5 +73,5 @@ fdtput -t x "$dt" /reserved-memory/splash_region reg 0 e3940000 0 2b00000
 fdtput -p -t x "$dt" /chosen linux,initrd-start 1000000
 fdtput -t x "$dt" /chosen linux,initrd-end 6000000
 cd product
-sha256sum SILICIUM_UEFI.fd shim.bin muyu.dtb > SHA256SUMS
+sha256sum SILICIUM_UEFI.fd shim.bin muyu.dtb PROBE.fd > SHA256SUMS
 cat SHA256SUMS
