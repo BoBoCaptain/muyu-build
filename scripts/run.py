@@ -99,6 +99,9 @@ def build(work,env,variant):
                     stdout=subprocess.PIPE,stderr=subprocess.STDOUT) as proc:
                 for raw in proc.stdout:
                     line=raw.decode('utf-8','replace').rstrip()
+                    if name=='toolchain' and re.match(r'^\[\d+/\d+\]',line):
+                        current,total=re.match(r'^\[(\d+)/(\d+)\]',line).groups()
+                        if int(current)%250==0: print('LLVM',current,'of',total,flush=True)
                     if line and not re.match(r'^\s*(?:\d+\s*\||\||\^)',line):
                         log.append(line)
                 rc=proc.wait()
@@ -119,17 +122,24 @@ def build(work,env,variant):
     lines=source.read_text().splitlines()
     def run(name,start,end,cwd=work,**kw):
         return step(name,block(lines,start,end),cwd,**kw)
-    run('environment',101,106,optional=True)
+    linux=sys.platform=='linux'
+    if linux:
+        run('environment',106,106,optional=True)
+        step('host','uname -m && nproc && free -h && df -h .')
+        step('dependencies','sudo apt-get update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential git patch flex bison bzip2 cpio rsync curl wget ca-certificates tcsh unifdef cmake clang lld mtools pkg-config ninja-build python3 python3-dev xz-utils libssl-dev zlib1g-dev libbsd-dev uuid-dev llvm-dev libclang-dev device-tree-compiler autoconf automake libtool libblocksruntime-dev')
+        step('check-host','python3 scripts/linux/setup-toolchain.py --check',core)
+    else:
+        run('environment',101,106,optional=True)
     step('contract','python3 scripts/check-core-contract.py --core ../UniXNU',board)
     step('patch-copies','python3 scripts/check-patch-copies.py',board)
     run('component-checks',148,150,board,optional=True)
-    run('tools',162,172)
+    if not linux: run('tools',162,172)
     if paths.exists():
         env['PATH']=':'.join(paths.read_text().splitlines()[::-1])+':'+env['PATH']
     run('wifi-sources',185,185)
     run('wifi-prepare',186,186)
     run('bluetooth-prepare',187,187)
-    run('verify-tools',191,199)
+    if not linux: run('verify-tools',191,199)
     run('soc',203,218)
     run('clang-compatibility',238,269)
     if variant=='d02':
@@ -139,6 +149,18 @@ def build(work,env,variant):
     if core_ok:
         run('references',274,276,core)
         run('ipsw',281,282,core)
+        if linux:
+            step('target-check','./unixnu defconfig muyu-macos_defconfig -D ../UniXNU-uke',core)
+            step('tree-check','./unixnu tree -D ../UniXNU-uke',core)
+            setup=core/'scripts/linux/setup-toolchain.py'
+            script=setup.read_text()
+            for tag,sha in [('1030.6.3-ld64-956.6','627072c3720a03efd0ce061161c10b0ca09b8fc7'),('swift-6.4.0-RELEASE','024805abec6daa9cdda569fd736b9c7686dfd735'),('bootstrap_cmds-138','c71d2d72f48995baaea76148f61002e5299841de')]:
+                check(repr(tag) in script)
+                script=script.replace(repr(tag),repr(sha))
+                print('tool revision',tag,sha,flush=True)
+            setup.write_text(script)
+            step('toolchain','sudo /usr/bin/python3 -u scripts/linux/setup-toolchain.py --package-manager none -j 4',core)
+            step('verify-toolchain','/opt/unixnu-linux/llvm/bin/clang --version && /opt/unixnu-linux/CommandLineTools/usr/bin/ld -v',core,optional=True)
         bs=run('bootstrap',297,309,core,make=True)
         def refresh():
             if meta.exists():
@@ -166,19 +188,26 @@ def build(work,env,variant):
     check(not failures and 'UKE_OUT_DIR' in env)
     kernel=Path(env['UKE_OUT_DIR'])/'kernel/kernel.macho'
     check(kernel.resolve().is_relative_to(core.resolve()) and not kernel.is_symlink())
-    check(step('architecture','xcrun lipo -verify_arch arm64 kernel.macho',kernel.parent))
+    import struct
+    with kernel.open('rb') as f:
+        magic,cpu,subtype=struct.unpack('<III',f.read(12))
+    print('Mach-O cpu',cpu,'subtype',subtype&0xffffff,flush=True)
+    check(magic==0xfeedfacf and cpu==0x0100000c)
+    if not linux:
+        check(step('architecture','xcrun lipo -info kernel.macho',kernel.parent))
     shutil.copyfile(kernel,work/'kernel.macho')
 
 def main():
-    check(sys.platform=='darwin' and sys.argv[1] in ('stock','d02'))
+    check(sys.platform in ('darwin','linux') and sys.argv[1] in ('stock','d02'))
+    osname=sys.platform
     host={'arm64':'arm64','x86_64':'amd64'}[os.uname().machine]
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         tool = work / 'tool.tar.gz'
         print('BEGIN age-verification', flush=True)
         quiet(['curl','-fsSL','--proto','=https','--proto-redir','=https','--retry','2',
-               f'https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-{host}.tar.gz','-o',tool])
-        check(digest(tool) == (MAC_AGE if host=='arm64' else '1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade'))
+               f'https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-{osname}-{host}.tar.gz','-o',tool])
+        check(digest(tool) == ('63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd' if osname=='linux' else MAC_AGE if host=='arm64' else '1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade'))
         age = work / 'age-cli'
         with tarfile.open(tool) as t, age.open('xb') as f:
             member = t.getmember('age/age')
