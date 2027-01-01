@@ -82,6 +82,8 @@ test "$(git -C {directory} rev-parse HEAD)" = "{rev}"
 
 # Edits apply after the board patches. Exact source hashes guard every range.
 OFFLINE_FILES = {
+    "NativeLegacyDisplay.cpp": "bd1769f4a45930dbf6b537d8277f208d61502a799f8a264c2a40ade410511eee",
+    "NativeAdrenoPublish.cpp": "4489acc64451611e5791e5bdeb7de336c4cf1c5680c9228744bdefc5d014c3e9",
     "UkeDpu9Sysctl.c": "bf045f95b36981faa8267b88e8ad0af60fe0fb959b8e902c8a21c21e71a7cefc",
     "UkeSleep.cpp": "cda196f57e3db0f113580346eb163a8e77cc1e9116cb3be6b8c5ecf5a599a328",
     "LegacyDisplayProbe.cpp": "40280c8f02024015636c84c758f4cfd33430ebb49e2f9a565695812daf2c5857",
@@ -92,8 +94,11 @@ OFFLINE_FILES = {
     "build-macos27-legacy-display.py": "f1aa86dfa982742efe35958f51cc590a5306d25399a3f742d4494523ddc9483b"
 }
 def offline(board):
+    drivers={'NativeAdrenoPublish.cpp':'drivers/Adreno740','NativeLegacyDisplay.cpp':'drivers/GopFramebuffer'}
     changes={
-        'UkeDpu9Sysctl.c':[(39,61),(244,490)],
+        'NativeAdrenoPublish.cpp':[(1223,1223),(1237,1238),(1248,1265)],
+        'NativeLegacyDisplay.cpp':[(395,397)],
+        'UkeDpu9Sysctl.c':[(39,61),(244,346),(348,490)],
         'UkeSleep.cpp':[(27,34),(40,46),(50,50),(153,153),(161,163),(193,202),
                         (206,214),(229,229),(261,264),(301,304),(319,319),(331,331)],
         'LegacyDisplayProbe.cpp':[(569,572),(575,575),(578,580),(587,587),(605,611),(674,674)],
@@ -103,7 +108,7 @@ def offline(board):
         'UkeUsbBoard.cpp':[(5,6),(1817,1832)],
         'build-macos27-legacy-display.py':[(1022,1085)]}
     for name,ranges in changes.items():
-        path=board/('scripts' if name.endswith('.py') else 'package')/name
+        path=board/drivers.get(name,'scripts' if name.endswith('.py') else 'package')/name
         src=path.read_text(encoding='utf8')
         if hashlib.sha256(src.encode()).hexdigest()!=OFFLINE_FILES[name]:
             raise ValueError('offline source mismatch: '+name)
@@ -121,7 +126,27 @@ def offline(board):
             rows=[x.replace('if (&native_ufs_dpu_state || &native_legacy_direct)','if (&native_legacy_direct)').replace('smmu=%x flips=', 'flips=') if 'native_ufs_dpu_state' not in x or 'if (&native_ufs_dpu_state' in x else '' for x in rows]
             rows[2161]=rows[2161].split(' bt(st=')[0]+'\\n",\n'
             rows[2167]=rows[2167].rstrip()[:-1]+');\n'
+        if name=='NativeAdrenoPublish.cpp':
+            # No shared mapping lock. Treat any unexpected scanout as busy.
+            rows[1247]='    (void)offset; (void)bytes;\n    return active[0].first ? active[0].first : ~uint64_t(0);\n'
+        if name=='NativeLegacyDisplay.cpp':
+            # No DPU mapping provider on this read-only board. Never arm scanout.
+            rows[394]='static constexpr bool d02HasDpuWindow=false;\nstatic uint32_t d02RejectMap(unsigned,const uint64_t *,unsigned){return 0;}\n'
+            rows[1685]='        if(mode<2 || !d02HasDpuWindow || !primary)return;\n'
+            rows[1686]=''
+            rows[2916]='           scan!=2 || pm!=1 || phase!=4 || !d02HasDpuWindow ||\n'
+            rows[2917]='           !&uke_dpu9_pair_backing || !&uke_dpu9_pair_flush ||\n'
+            rows=[x.replace('!&uke_ufs_dpu_map_external','!d02HasDpuWindow').replace('uke_ufs_dpu_map_external(', 'd02RejectMap(').replace('native_ufs_dpu_map(', 'd02RejectMap(') for x in rows]
+        if name.endswith('.py'):
+            check('remoteproc = device_kit' in rows[777] and 'if False:' in rows[778])
+            rows[777]+="compile_cpp(remoteproc / 'Sm7675Scm.cpp', OUT / 'Sm7675Scm.o', ('-I', str(remoteproc), '-I', str(KITS)))\nextra_objects.append(OUT / 'Sm7675Scm.o')\n"
+            check('sep_bridge.is_file()' in rows[1007] and 'sep_bridge.is_file()' in rows[1016])
+            rows[1007]="    sep_reg_flags = ('-Oz', '-I', str(sep_dir))\n"
+            rows[1016:1020]=['','','',"    print('MinimalAppleSEP: no optional storage bridge')\n"]
         data=''.join(rows)
+        if name in drivers:
+            check(not re.search(r'\b(?:native|uke)_ufs_dpu_',re.sub(r'//[^\n]*','',data)))
+
         if name.endswith('.py'):
             check(data.count('if False:  # D02 offline profile')==3 and 'kb_enabled = False' in data)
             compile(data,name,'exec')
@@ -143,11 +168,16 @@ def missing_symbols(lines):
 
 def link_report(out):
     logs=sorted(out.rglob('kernel.log')) or sorted(out.parent.parent.rglob('kernel.log'))
+    logs+=sorted(out.rglob('prelink.log'))
     if not logs:
         print('LD-REPORT unavailable',flush=True)
     for log in logs:
         with log.open(errors='replace') as f:
-            names=missing_symbols(f)
+            detail=list(f)
+            names=missing_symbols(detail)
+        for line in detail:
+            if names and re.search(r' in .+\.o\)\s*$',line):
+                print('LD-REF '+clean(line.strip()),flush=True)
         print('LD-REPORT count',len(names),flush=True)
         for name in names:
             print('LD-MISSING '+name,flush=True)
