@@ -47,7 +47,8 @@ def seal(work, age, recipient, output):
 import re
 from collections import deque
 DEVICE='83e837f353f249105f61619ca2f64ceee3ff79dd'
-CORE='daafee36c6f16d3d0734cf403170e074755ea6cb'
+PAIRED=os.environ.get('CORE_PAIR')=='muyu'
+CORE='bc3205393ccc6815a19c00a9d4c866a9aa9d5114' if PAIRED else 'daafee36c6f16d3d0734cf403170e074755ea6cb'
 CI='2c22383c7149f72e6b4a5eba5b8cac9539d7f8b0e7e39df0173ea4bf107371f3'
 def block(lines,start,end):
     body=[]
@@ -116,7 +117,7 @@ def build(work,env,variant):
         return rc==0
     print('device',DEVICE,'core',CORE,flush=True)
     device_ok=step('device',fetch('yym108/UniXNU-muyu',DEVICE,'UniXNU-uke'))
-    core_ok=step('core',fetch('TongHuaQWQ/UniXNU',CORE,'UniXNU'))
+    core_ok=step('core',fetch('yym108/UniXNU' if PAIRED else 'TongHuaQWQ/UniXNU',CORE,'UniXNU'))
     source=board/'.github/workflows/build-kernel-min.yml'
     check(device_ok and digest(source)==CI)
     lines=source.read_text().splitlines()
@@ -130,7 +131,7 @@ def build(work,env,variant):
         step('check-host','python3 scripts/linux/setup-toolchain.py --check',core)
     else:
         run('environment',101,106,optional=True)
-    step('contract','python3 scripts/check-core-contract.py --core ../UniXNU',board)
+    step('contract','python3 scripts/check-core-contract.py --core ../UniXNU --defconfig muyu-macos_defconfig',board)
     step('patch-copies','python3 scripts/check-patch-copies.py',board)
     run('component-checks',148,150,board,optional=True)
     if not linux: run('tools',162,172)
@@ -145,6 +146,7 @@ def build(work,env,variant):
     if variant=='d02':
         env['MUYU_TOUCH_PANEL']='tm'
         step('board','python3 -I -B "'+str(ROOT/'scripts/board.py')+'" board.toml',board)
+        step('contract-adjusted','python3 scripts/check-core-contract.py --core ../UniXNU --defconfig muyu-macos_defconfig',board)
         step('touch-test','xcrun clang -std=c11 -O2 NvtTouchCore.c Test/touch-core.c -o ../../touch-test && ../../touch-test',board/'drivers/NativeNovatekTouch')
     if core_ok:
         run('references',274,276,core)
