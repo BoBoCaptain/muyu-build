@@ -1,10 +1,10 @@
-name: MUYU G GPU addon
+name: MUYU G paired GPU R2
 'on':
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: upstream-G-addon
+  group: upstream-G-paired-R2
   cancel-in-progress: false
 jobs:
   gpu:
@@ -30,7 +30,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: sealed-gpu-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.runner }}
+          name: sealed-gpu-R2-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.runner }}
           path: sealed/gpu.tar.age
           if-no-files-found: error
           compression-level: 0

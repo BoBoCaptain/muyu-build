@@ -1,18 +1,17 @@
 """GPU-only build entry for F's isolated hosted macOS job. No upload step."""
 from pathlib import Path
-import difflib, json, os, struct, subprocess, sys, zlib
+import hashlib, shutil, tomllib, difflib, json, os, struct, subprocess, sys, zlib
 DEVICE="83e837f353f249105f61619ca2f64ceee3ff79dd"
 MESA="85fda3b36405bcaea8bffc64aa4f2651dc90770d"
 TREE="b72ff1eb2138026ed6aba524770899faabf7d7c8"
 MIRROR="https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa"
-TRANSLATOR="87a869f7fc4b73265d4812c40d8cccb6a83c7b17"
+TRANSLATOR="555b13d57e09bff70996a88cff64f1275256d5cf"
 PINS={
- ".":("UniXNU/UniXNU","4a9aab78c1f42c1819ad8e994da7743e4ad1e14a"),
- "drivers/Adreno740":("Allenwdk/Adreno735","712b83d4af7cbcac6b3f82f3da302720f91099c2"),
- "drivers/AdrenoMetal":("UniXNU/AdrenoMetal","a28c12ee2abee7ad6297c43f54a2629a6c3c33d1"),
- "drivers/GopFramebuffer":("UniXNU/GopFramebuffer","c24022f03d812b2d7637825fe3e91896d6bba100"),
+ ".":("yym108/UniXNU","bc3205393ccc6815a19c00a9d4c866a9aa9d5114"),
+ ".cache/muyu":("yym108/UniXNU-muyu",DEVICE),
+ "drivers/AdrenoMetal":("UniXNU/AdrenoMetal","a4f768f65f08cd7c1b1e33588a1d600774641049"),
  "kits/AdrenoPM4":("UniXNU/AdrenoPM4","282606b528b2595bc4274ea7490b62b323f35a5f"),
- ".cache/gpu-reference/metal2vulkan":("UniXNU/metal2vulkan",TRANSLATOR),
+ ".cache/gpu-reference/metal2vulkan":("steelbrain/metal2vulkan",TRANSLATOR),
  ".cache/mesa-work":(MIRROR,MESA)}
 NAME="NativeAdrenoMetal"
 FILES={"Contents/MacOS/"+NAME,"Contents/MacOS/libvulkan_freedreno.dylib",
@@ -28,7 +27,15 @@ def checkout(path,url,sha):
     path.mkdir(parents=True,exist_ok=True)
     need(not any(path.iterdir()),"nonempty checkout")
     run("git","init","-q",path)
-    run("git","-C",path,"fetch","-q","--depth=1","--no-tags",url,sha)
+    if sha==DEVICE:
+        run("git","-C",path,"config","remote.origin.url",url)
+        run("git","-C",path,"config","remote.origin.promisor","true")
+        run("git","-C",path,"config","remote.origin.partialclonefilter","blob:none")
+        run("git","-C",path,"fetch","-q","--filter=blob:none","--depth=1","--no-tags","origin",sha)
+        run("git","-C",path,"sparse-checkout","set","--no-cone","/feeds.toml","/board.toml",
+            "/drivers/Adreno740/*.h","/drivers/Adreno740/*.inc","/drivers/GopFramebuffer/*.h","/drivers/GopFramebuffer/*.inc")
+    else:
+        run("git","-C",path,"fetch","-q","--depth=1","--no-tags",url,sha)
     run("git","-C",path,"checkout","-q","--detach","FETCH_HEAD")
     need(read("git","-C",path,"rev-parse","HEAD")==sha,"source mismatch")
 def turnip(text):
@@ -39,6 +46,25 @@ def include_flags(text):
     key="'-fstack-protector-strong']"
     need(text.count(key)==1,"compiler flags drift")
     return text.replace(key,key[:-1]+", '-DHAVE_DLFCN_H=1', '-D_DARWIN_C_SOURCE=1']")
+def board_headers():
+    device=Path(".cache/muyu")
+    cfg=tomllib.loads((device/"board.toml").read_text(encoding="utf-8"))["gpu"]
+    need(cfg["model"]=="Adreno735" and int(cfg["chip_id"],16)==0x43030b00,"unexpected GPU")
+    feeds=(device/"feeds.toml").read_text(encoding="utf-8")
+    need(PINS["drivers/AdrenoMetal"][1] in feeds and 'local = "drivers/Adreno740"' in feeds,"feed mismatch")
+    for sub in ("drivers/Adreno740","drivers/GopFramebuffer"):
+        dest=Path(sub)
+        dest.mkdir(parents=True,exist_ok=True)
+        need(not any(dest.iterdir()),"nonempty gitlink")
+        for f in (device/sub).rglob("*"):
+            if f.is_dir(): continue
+            need(f.is_file() and not f.is_symlink() and f.suffix in (".h",".inc"),"unexpected driver input")
+            target=dest/f.relative_to(device/sub)
+            target.parent.mkdir(exist_ok=True,parents=True)
+            shutil.copyfile(f,target)
+    abi=Path("drivers/Adreno740/NativeAdrenoABI.h")
+    need(hashlib.sha256(abi.read_bytes()).hexdigest()=="472d8e5ec9dc8029954a6c74a565bc1d48ecfafec506cbf1a3e4f4334a1ac687","ABI mismatch")
+    print("stage: paired ABI verified",flush=True)
 def prepare():
     mesa=Path(".cache/mesa-work")
     pins=Path("scripts/data/adreno-compiler-inputs.json")
@@ -52,19 +78,19 @@ def prepare():
         need(path.is_relative_to(Path("patches/mesa").resolve()),"patch scope")
         run("git","-C",mesa,"apply",path)
     for rel in cfg["patches"]: apply(rel)
-    need("0x43030b00" in (mesa/"src/freedreno/common/freedreno_devices.py").read_text().lower(),"unknown ID")
+    need("0x43030b00" in (mesa/"src/freedreno/common/freedreno_devices.py").read_text(encoding="utf-8").lower(),"unknown ID")
     unit="src/freedreno/vulkan/tu_knl_darwin.cc"
-    old=(mesa/unit).read_text()
+    old=(mesa/unit).read_text(encoding="utf-8")
     new=turnip(old)
     rel="patches/mesa/turnip-muyu-a735.patch"
     delta=difflib.unified_diff(old.splitlines(True),new.splitlines(True),"a/"+unit,"b/"+unit)
     with open(rel,"x") as f: f.write(f"diff --git a/{unit} b/{unit}\n"+"".join(delta))
     apply(rel)
-    need((mesa/unit).read_text()==new,"wrong Turnip mapping")
+    need((mesa/unit).read_text(encoding="utf-8")==new,"wrong Turnip mapping")
     cfg["patches"].append(rel)
     pins.write_text(json.dumps(cfg,indent=2)+"\n")
     p=Path("scripts/build-turnip-darwin.py")
-    p.write_text(include_flags(p.read_text()))
+    p.write_text(include_flags(p.read_text(encoding="utf-8")))
 def collect(bundle):
     result={}
     for f in bundle.rglob("*"):
@@ -123,6 +149,7 @@ def main():
         print("stage: source",folder,sha,flush=True)
         checkout(Path(folder),repo if repo==MIRROR else "https://github.com/"+repo+".git",sha)
     need(not Path(".cache/firmware").exists(),"unexpected firmware directory")
+    board_headers()
     print("stage: Mesa patches",flush=True)
     prepare()
     print("stage: plugin",flush=True)
@@ -131,7 +158,7 @@ sys.path.insert(0,'scripts')
 spec=importlib.util.spec_from_file_location('runtime','scripts/build-boot-runtime.py')
 b=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(b)
-b.build_plugin('macos27',4096)
+b.build_plugin('macos27')
 """
     run(sys.executable,"-c",driver)
     plugin=Path("build/adreno-metal-plugin-macos27").resolve()
