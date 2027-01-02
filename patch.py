@@ -60,6 +60,16 @@ edit(pkg/'Library/MemoryMapLib/MemoryMapLib.c',[
     R.MemoryType=Reserv;
     if (!UkeAppend(R,Start,Limit,&Count) || !UkeCut(Free,&FreeCount,(UKE_RAM_RANGE){Start,Limit})) { return; }
   }
+  // Claim the whole aligned allocation before DXE consumes the high run.
+  UKE_RAM_RANGE Main={0x8C0000000ULL,0x9C0200000ULL};
+  BOOLEAN SpanOk=FALSE;
+  for (UINTN J=0; J<FreeCount; J++) {
+    if (Free[J].Base<=Main.Base && Free[J].End>=Main.End) { SpanOk=TRUE; }
+  }
+  if (!SpanOk) { return; }
+  EFI_MEMORY_REGION_DESCRIPTOR Owner=UkeFreeDescriptor();
+  Owner.MemoryType=LdCode;
+  if (!UkeAppend(Owner,Main.Base,Main.End,&Count) || !UkeCut(Free,&FreeCount,Main)) { return; }
   // Restrict free descriptors to the known DXE heap and the D02 high run.
   for (UINTN I=0; I<FreeCount; I++) {
     UINT64 Lo=Free[I].Base>=0x880000000ULL ? 0x8C0000000ULL : 0xBAB00000ULL;
@@ -69,7 +79,7 @@ edit(pkg/'Library/MemoryMapLib/MemoryMapLib.c',[
     if (Free[I].Base>=Free[I].End) { Free[I]=Free[--FreeCount]; I--; }
   }'''),
 (310,311,'BOOLEAN Reclaim','    BOOLEAN Reclaim = FALSE;'),
-(374,374,'mPreparedCount', '''  BOOLEAN HaveHigh=FALSE, HaveHeap=FALSE;
+(374,374,'mPreparedCount', '''  BOOLEAN HaveHigh=SpanOk, HaveHeap=FALSE;
   for (UINTN I=0; I<Count; I++) {
     EFI_MEMORY_REGION_DESCRIPTOR *D=&mPrepared[I];
     if (D->MemoryType!=Conv || D->ResourceType!=SYS_MEM) { continue; }
@@ -93,7 +103,7 @@ assert 'mPreparedCount ? mPrepared : gMemoryDescriptor' in tail and 'CpuDeadLoop
 reasons=['FDT HEADER','FDT NODES OR CELLS','RAM OR INITRD','BANK BOUNDS','BANK OVERLAP',
          'HIGH UNDER 4G','RESERVED REG','RESERVE TABLE','RESERVE OVERFLOW','RESERVE END',
          'CARVEOUT','FDT OR DMA','CPU GUARD','INITRD FDT OVERLAP','DECODE SPACE','INPUT BOUNDS',
-         'INPUT CARVEOUT','OVERLAY NOT FREE','OVERLAY STATIC CONFLICT','OVERLAY DESCRIPTOR',
+         'INPUT CARVEOUT','OVERLAY NOT FREE','OVERLAY STATIC CONFLICT','OVERLAY DESCRIPTOR','MAIN NOT FREE','MAIN DESCRIPTOR',
          'STATIC DESCRIPTOR','SPLIT','HELD','INPUT SPLIT','INPUT DESCRIPTOR','FREE SPLIT',
          'FREE DESCRIPTOR','FINAL LENGTH','FINAL BOUNDS']
 assert body.count('return;')==len(reasons),body.count('return;')
@@ -114,7 +124,7 @@ edit(sec/'UkePlatformSecLib.c',[
     CpuDeadLoop ();
     for (;;) {}
   }
-  DEBUG ((DEBUG_ERROR, "D02 SEC MAP OK\\n" ));''')])
+  DEBUG ((DEBUG_ERROR, "D02 SEC MAP OK LD 8C0000000+100200000\\n" ));''')])
 inf=sec/'UkePlatformSecLib.inf'
 inf.write_text(inf.read_text().rstrip()+'\n  BaseLib\n  DebugLib\n')
 (driver/'D02.h').write_bytes(Path('D02.h').read_bytes())
@@ -151,21 +161,21 @@ edit(driver/'DarwinBoot.c',[
 (685,684,'*Image;', '''  VOID *D02Blob[2]={NULL,NULL};
   UINTN D02Bytes[2]={0,0};
   UINT64 D02Pa[2];'''),
-(845,844,'ReadBootVideo','''  if (!Policies || U64((UINT8 *)Policies+16)!=3) { D02Stop(L"POLICIES"); }
+(845,844,'ReadBootVideo','''  if (!Policies || U64((UINT8 *)Policies+16)!=3) { D02Stop(3,L"POLICIES"); }
   for (UINTN K=0; K<2; K++) {
-    if (D02Meta[K]==MAX_UINTN) { D02Stop(L"METADATA SLOT"); }
+    if (D02Meta[K]==MAX_UINTN) { D02Stop(4,L"METADATA SLOT"); }
     CopyMem(TreePath,Request->KernelPath,Length);
-    if (RETURN_ERROR(StrCatS(TreePath,Length/sizeof(CHAR16)+11,K==0 ? L".owner" : L".wmap"))) { D02Stop(L"METADATA PATH"); }
+    if (RETURN_ERROR(StrCatS(TreePath,Length/sizeof(CHAR16)+11,K==0 ? L".owner" : L".wmap"))) { D02Stop(5,L"METADATA PATH"); }
     Status=ReadFile(Root,TreePath,K==0 ? 41504 : 524224,&D02Blob[K],&D02Bytes[K]);
     if (EFI_ERROR(Status) || !D02Blob[K] ||
         (K==0 ? (D02Bytes[K]<38944 || D02Bytes[K]>41504) : D02Bytes[K]!=524224)) {
-      D02Stop(K==0 ? L"OWNER INPUT" : L"WRITE MAP INPUT");
+      D02Stop(K==0 ? 10 : 11,K==0 ? L"OWNER INPUT" : L"WRITE MAP INPUT");
     }
   }'''),
 (856,856,'Used =','''  D02Pa[0]=ALIGN_VALUE(PolicyAddress+PolicySize,SIZE_16KB);
   D02Pa[1]=ALIGN_VALUE(D02Pa[0]+D02Bytes[0],SIZE_16KB);
   Used=ALIGN_VALUE(D02Pa[1]+D02Bytes[1],SIZE_16KB)-Address;
-  if (D02Pa[0]<PolicyAddress || D02Pa[1]<D02Pa[0] || Used>WindowSize-BLOCK_SIZE) { D02Stop(L"METADATA RANGE"); }'''),
+  if (D02Pa[0]<PolicyAddress || D02Pa[1]<D02Pa[0] || Used>WindowSize-BLOCK_SIZE) { D02Stop(6,L"METADATA RANGE"); }'''),
 (904,903,'FreePool (Image)','''  for (UINTN K=0; K<2; K++) {
     CopyMem((VOID *)(UINTN)D02Pa[K],D02Blob[K],D02Bytes[K]);
     WriteUnaligned64((UINT64 *)(UINTN)(TreeAddress+D02Meta[K]),D02Pa[K]);
@@ -173,21 +183,24 @@ edit(driver/'DarwinBoot.c',[
     FreePool(D02Blob[K]); D02Blob[K]=NULL;
   }'''),
 (954,953,'if (Root','  for (UINTN K=0; K<2; K++) { if (D02Blob[K]) { FreePool(D02Blob[K]); } }'),
-(847,847,'AllocateWindow','''  if (D02Slot==MAX_UINTN) { D02Stop(L"ADT SLOT"); }
+(847,847,'AllocateWindow','''  if (D02Slot==MAX_UINTN) { D02Stop(7,L"ADT SLOT"); }
   Address=D02_FIRST+(Kernel.Base & (BLOCK_SIZE-1));
   Status=GetMap(&Map,&Capacity,&MapSize,&Key,&Stride);
-  if (EFI_ERROR(Status) || !D02Owns(Map,MapSize,Stride,Address,WindowSize)) { D02Stop(L"OWNERSHIP"); }'''),
+  if (EFI_ERROR(Status) || !D02Owns(Map,MapSize,Stride,Address,WindowSize)) { D02Stop(8,L"OWNERSHIP"); }'''),
 (880,879,'if (','  CopyMem((VOID *)(UINTN)(TreeAddress+D02Slot),D02Overlay,sizeof(D02Overlay));'),
 (962,962,'FreePages',''),
 (990,989,'mImage =','''  EFI_PHYSICAL_ADDRESS Start=D02_FIRST;
-  Status=gBS->AllocatePages(AllocateAddress,EfiLoaderCode,EFI_SIZE_TO_PAGES(D02_SIZE+BLOCK_SIZE),&Start);
-  if (EFI_ERROR(Status) || Start!=D02_FIRST) { DiagDraw(L"D02 STOP EARLY RESERVE",1); D02Stop(L"RESERVE"); }
+  // SEC supplied the LdCode allocation HOB. Never allocate this range twice.
+
   EFI_MEMORY_DESCRIPTOR *EarlyMap=NULL;
   UINTN EarlyCap=0, EarlySize=0, EarlyKey=0, EarlyStep=0;
   Status=GetMap(&EarlyMap,&EarlyCap,&EarlySize,&EarlyKey,&EarlyStep);
-  if (EFI_ERROR(Status) || !D02Covered(EarlyMap,EarlySize,EarlyStep,Start,D02_SIZE+BLOCK_SIZE,EfiLoaderCode) ||
+  if (EFI_ERROR(Status) || !D02Covered(EarlyMap,EarlySize,EarlyStep,Start,D02_SIZE+BLOCK_SIZE,EfiLoaderCode)) {
+    D02Stop(1,L"EARLY RESERVE");
+  }
+  if (
       !D02Owns(EarlyMap,EarlySize,EarlyStep,Start,D02_SIZE)) {
-    DiagDraw(L"D02 STOP EARLY MAP",1); D02Stop(L"EARLY MAP");
+    DiagDraw(L"D02 STOP EARLY MAP",1); D02Stop(2,L"EARLY MAP");
   }
   FreePool(EarlyMap);
   Print(L"D02 RESERVED %lx + %lx\\n",Start,(UINT64)(D02_SIZE+BLOCK_SIZE));
@@ -200,16 +213,16 @@ edit(driver/'DarwinBoot.c',[
   }
   // D02_PROBE_POINT
   '''),
-(785,785,'WindowSize == 0','  if (WindowSize != D02_SIZE) { DiagDraw(L"D02 STOP ADT SIZE",0); CpuDeadLoop(); for (;;) {} }'),
+(785,785,'WindowSize == 0','  if (WindowSize != D02_SIZE) { D02Stop(12,L"ADT SIZE"); }'),
 (848,848,'EFI_ERROR','''  if (EFI_ERROR(Status) || !D02Window(Address,WindowSize)) {
-    DiagDraw(L"D02 STOP WINDOW",9); CpuDeadLoop(); for (;;) {}
+    D02Stop(13,L"WINDOW");
   }'''),
 (914,914,'command line',''),
 (937,936,'for (Attempt','''  CHAR16 D02Line[100];
   UnicodeSPrint(D02Line,sizeof(D02Line),L"D02 FINAL %lx - %lx SIZE %lx",Address,Address+WindowSize,(UINT64)WindowSize);
   Print(L"%s\\n",D02Line);
   DiagDraw(D02Line,5);
-  if (!D02Owns(Map,MapSize,Stride,Address,WindowSize)) { D02Stop(L"LAST MAP"); }
+  if (!D02Owns(Map,MapSize,Stride,Address,WindowSize)) { D02Stop(9,L"LAST MAP"); }
   for (UINTN K=0; K<4; K++) {
     UINT64 P=D02Overlay[2*K], N=D02Overlay[2*K+1];
     SetMem((VOID *)(UINTN)P,4096,(UINT8)(0xA0+K));
@@ -219,7 +232,7 @@ edit(driver/'DarwinBoot.c',[
     DiagDraw(D02Line,7+K);
   }'''),
 (944,943,'ExitBootServices','''    if (!D02Owns(Map,MapSize,Stride,Address,WindowSize)) {
-      if (Attempt==0) { DiagDraw(L"D02 STOP MAP",6); }
+      if (Attempt==0) { DiagDraw(L"D02 STOP MAP",6); D02Stop(14,L"MAP"); }
       CpuDeadLoop(); for (;;) {}
     }''')])
 print('D02 RAM-only edits applied')

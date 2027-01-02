@@ -40,8 +40,13 @@ static int D02Owns(EFI_MEMORY_DESCRIPTOR *m, UINTN bytes, UINTN stride, UINT64 a
   return 1;
 }
 #ifndef D02_TEST
-static void D02Stop(const CHAR16 *s) {
-  Print(L"D02 STOP %s\n",s);
+STATIC VOID DiagDraw(CONST CHAR16 *Text, UINTN Row);
+static void D02Stop(UINT32 id,const CHAR16 *s) {
+  CHAR16 line[80];
+  UnicodeSPrint(line,sizeof(line),L"D02 E%02u STOP %s",id,s);
+  DiagDraw(line,0);
+  DEBUG ((DEBUG_ERROR, "D02 E%02u STOP %s\n",id,s));
+  Print(L"%s\n",line);
   CpuDeadLoop();
   for (;;) {}
 }
