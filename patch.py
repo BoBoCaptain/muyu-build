@@ -80,9 +80,43 @@ edit(pkg/'Library/MemoryMapLib/MemoryMapLib.c',[
     else { return; }
   }
   if (HaveHigh && HaveHeap && Count<=255) { mPreparedCount=Count; }'''),
-(382,384,'Pass Data','''  if (!mPreparedCount) { CpuDeadLoop(); for (;;) {} }
-  *MemoryDescriptor=mPrepared;
-  *MemoryDescriptorCount=(UINT8)mPreparedCount;''')])
+ ])
+# GetMemoryMap is deliberately unchanged. Each module has its own static library.
+lib=pkg/'Library/MemoryMapLib'
+sec=pkg/'Library/UkePlatformSecLib'
+source=lib/'MemoryMapLib.c'
+text=source.read_text()
+at=text.index('VOID\nUkePrepareMemoryMap (')
+end=text.index('\n}',at)
+prefix,body,tail=text[:at],text[at:end],text[end:]
+assert 'mPreparedCount ? mPrepared : gMemoryDescriptor' in tail and 'CpuDeadLoop' not in tail
+reasons=['FDT HEADER','FDT NODES OR CELLS','RAM OR INITRD','BANK BOUNDS','BANK OVERLAP',
+         'HIGH UNDER 4G','RESERVED REG','RESERVE TABLE','RESERVE OVERFLOW','RESERVE END',
+         'CARVEOUT','FDT OR DMA','CPU GUARD','INITRD FDT OVERLAP','DECODE SPACE','INPUT BOUNDS',
+         'INPUT CARVEOUT','OVERLAY NOT FREE','OVERLAY STATIC CONFLICT','OVERLAY DESCRIPTOR',
+         'STATIC DESCRIPTOR','SPLIT','HELD','INPUT SPLIT','INPUT DESCRIPTOR','FREE SPLIT',
+         'FREE DESCRIPTOR','FINAL LENGTH','FINAL BOUNDS']
+assert body.count('return;')==len(reasons),body.count('return;')
+for reason in reasons:
+    body=body.replace('return;', 'return "'+reason+'";',1)
+body=body.replace('VOID\nUkePrepareMemoryMap','CONST CHAR8 *\nUkePrepareMemoryMap',1)
+body+='''
+  if (!HaveHeap) { return "NO DXE HEAP"; }
+  if (!HaveHigh) { return "NO HIGH RAM"; }
+  return mPreparedCount ? NULL : "TABLE COUNT";'''
+source.write_text(prefix+body+tail)
+edit(lib/'UkeMemoryMap.h',[(4,4,'VOID UkePrepareMemoryMap','CONST CHAR8 *UkePrepareMemoryMap (IN CONST VOID *Fdt);')])
+edit(sec/'UkePlatformSecLib.c',[
+(2,1,'PlatformSecLib.h','#include <Library/BaseLib.h>\n#include <Library/DebugLib.h>'),
+(8,8,'UkePrepareMemoryMap','''  CONST CHAR8 *Reason=UkePrepareMemoryMap ((CONST VOID *)(UINTN)gSecEntryArg0);
+  if (Reason != NULL) {
+    DEBUG ((DEBUG_ERROR, "D02 SEC STOP MAP %a\\n", Reason));
+    CpuDeadLoop ();
+    for (;;) {}
+  }
+  DEBUG ((DEBUG_ERROR, "D02 SEC MAP OK\\n" ));''')])
+inf=sec/'UkePlatformSecLib.inf'
+inf.write_text(inf.read_text().rstrip()+'\n  BaseLib\n  DebugLib\n')
 (driver/'D02.h').write_bytes(Path('D02.h').read_bytes())
 edit(driver/'DarwinBoot.c',[
 (19,18,'#include','#include "D02.h"'),

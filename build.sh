@@ -56,22 +56,20 @@ test "$(stat -c %s "$fv/SILICIUM_UEFI.fd")" = 3145728
 find "$fv/Ffs" -iname '*DarwinBoot*' | grep -qi DarwinBoot
 if find "$fv/Ffs" -mindepth 1 -maxdepth 1 -printf '%f\n' | grep -Ei 'UfsDxe|60FB166A-7362-441E-8CB2-7A59BC5BDDA4|UsbMassStorage|PartitionDxe|SdccDxe|UsbMsdDxe'; then exit 1; fi
 cp "$fv/SILICIUM_UEFI.fd" product/
-sed -i 's@// D02_PROBE_POINT@DiagDraw(L"D02 PROBE OK STOP",7); D02Stop(L"PROBE OK");@' db/DarwinBootPkg/Driver/DarwinBoot.c
-cd u
-compile_fd
-cd ..
-cp "$fv/SILICIUM_UEFI.fd" product/PROBE.fd
-clang --target=aarch64-none-elf -c -DFD_BASE=0xa7100000 -DFD_SIZE=0x300000 -DREQUIRES_KERNEL_HEADER=1 u/BootShim/BootShim.S -o shim.o
-llvm-objcopy -O binary shim.o product/shim.bin
-dtc -q -I dts -O dtb -i soc/dts -o product/muyu.dtb dev/dts/muyu.dts
-dt=product/muyu.dtb
-fdtput -p -t x "$dt" /reserved-memory '#address-cells' 2
-fdtput -p -t x "$dt" /reserved-memory '#size-cells' 2
-fdtput "$dt" /reserved-memory ranges
-fdtput -p -t s "$dt" /reserved-memory/splash_region label cont_splash_region
-fdtput -t x "$dt" /reserved-memory/splash_region reg 0 e3940000 0 2b00000
-fdtput -p -t x "$dt" /chosen linux,initrd-start 1000000
-fdtput -t x "$dt" /chosen linux,initrd-end 6000000
+python3 - <<'PY'
+from pathlib import Path
+import re
+rows=set()
+for path in Path('u/Build').rglob('*.map'):
+    if path.stem.lower() not in ('darwinboot','dxecore','simplefbdxe','sec','prepi'):continue
+    for l in path.read_text(errors='ignore').splitlines():
+        items=l.split()
+        if not items:continue
+        if not re.search(r'(?i)darwin|lzma|decompress|readkernel|readfile|memorymap|locatememoryregion|debugprint|framebuffer|serialportwrite|moduleentry|dxemain|dxeinitial|coremain|simplefb|platforminitialize',l):continue
+        words=[w for w in items if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{1,90}|[0-9a-fA-F]{1,16}(?::[0-9a-fA-F]{1,16})?',w)]
+        if len(words)>=2:rows.add(path.stem+' '+' '.join(words))
+Path('product/symbols.txt').write_text('\n'.join(sorted(rows))+'\n')
+PY
 cd product
-sha256sum SILICIUM_UEFI.fd shim.bin muyu.dtb PROBE.fd > SHA256SUMS
+sha256sum SILICIUM_UEFI.fd symbols.txt > SHA256SUMS
 cat SHA256SUMS
