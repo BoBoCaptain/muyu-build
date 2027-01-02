@@ -1,4 +1,4 @@
-name: I D02 inline
+name: I D02 V5
 'on':
   workflow_dispatch:
 permissions:
@@ -16,7 +16,7 @@ jobs:
         run: bash build.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: I-D02-inline
+          name: I-D02-V5
           path: product/
           if-no-files-found: error
           retention-days: 1

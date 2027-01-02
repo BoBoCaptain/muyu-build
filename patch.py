@@ -129,6 +129,21 @@ inf=sec/'UkePlatformSecLib.inf'
 inf.write_text(inf.read_text().rstrip()+'\n  BaseLib\n  DebugLib\n')
 (driver/'D02.h').write_bytes(Path('D02.h').read_bytes())
 edit(driver/'DarwinBoot.c',[
+(151,154,'AllocatePool','''  // SEC reserves this entire span as EfiLoaderCode before loading the driver.
+  if (D02_RAW_BASE < D02_FIRST || D02_RAW_BASE >= D02_RESERVE_END ||
+      RawSize > D02_RESERVE_END - D02_RAW_BASE) {
+    return EFI_BAD_BUFFER_SIZE;
+  }
+  *Image = (VOID *)(UINTN)D02_RAW_BASE;'''),
+(158,158,'FreePool (*Image)',''),
+(862,861,'ZeroMem','''  // Check before clearing, including the final owner and write-map ranges.
+  if (Address >= D02_RAW_BASE || Used >= D02_RAW_BASE - Address) {
+    D02Stop(15,L"RAW OVERLAP");
+  }'''),
+(904,904,'FreePool (Image)','''  if ((UINTN)Image != D02_RAW_BASE) { FreePool (Image); }
+  Image = NULL;'''),
+(955,955,'FreePool (Image)','  if (Image != NULL && (UINTN)Image != D02_RAW_BASE) { FreePool (Image); }'),
+(964,963,'return Status','  gBS->Stall (20000000);'),
 (19,18,'#include','#include "D02.h"'),
 (393,392,'STATIC','STATIC UINTN D02Slot=MAX_UINTN, D02Meta[2]={MAX_UINTN,MAX_UINTN};'),
 (406,405,'MemoryCandidate','  UINTN LocalSlot=MAX_UINTN, LocalMeta[2]={MAX_UINTN,MAX_UINTN};'),

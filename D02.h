@@ -1,3 +1,5 @@
+#define D02_RAW_BASE 0x9B0000000ULL
+#define D02_RESERVE_END 0x9C0200000ULL
 /* D02. Physical ends are exclusive. Caller supplies the EFI definitions. */
 #define D02_FIRST 0x8C0000000ULL
 #define D02_LAST  0x9C2004000ULL

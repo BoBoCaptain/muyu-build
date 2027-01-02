@@ -65,7 +65,7 @@ for path in Path('u/Build').rglob('*.map'):
     for l in path.read_text(errors='ignore').splitlines():
         items=l.split()
         if not items:continue
-        if not re.search(r'(?i)darwin|lzma|decompress|readkernel|readfile|memorymap|locatememoryregion|debugprint|framebuffer|serialportwrite|moduleentry|dxemain|dxeinitial|coremain|simplefb|platforminitialize',l):continue
+        if not re.search(r'(?i)darwin|Boot|gBS|gST|gRT|gDS|gImage|Print|GetMap|ReadFile|HandleProtocol|AllocatePool|FreePool|CopyMem|SetMem|ZeroMem|DiagDraw|D02|AdtNode|ParseKernel|ReadKernel|ReadBootVideo|StrCat|StrSize|lzma|decompress|readkernel|readfile|memorymap|locatememoryregion|debugprint|framebuffer|serialportwrite|moduleentry|dxemain|dxeinitial|coremain|simplefb|platforminitialize',l):continue
         words=[w for w in items if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{1,90}|[0-9a-fA-F]{1,16}(?::[0-9a-fA-F]{1,16})?',w)]
         if len(words)>=2:rows.add(path.stem+' '+' '.join(words))
 Path('product/symbols.txt').write_text('\n'.join(sorted(rows))+'\n')
