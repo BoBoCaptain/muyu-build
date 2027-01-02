@@ -82,6 +82,12 @@ def link_evidence(out, native):
         normalized.append(line)
     require(not any('d02-layout-only' in x for x in lines))
     require(any('JUsb.o' in x for x in objects.values()))
+    live='\n'.join(lines).split('# Symbols:\n',1)[1].split('# Dead Stripped Symbols:',1)[0]
+    for name in ('_d02_usb_armed','_d02_usb_log_char','_j_log'):
+        hits=re.findall(r'^0x\w+\s+(0x\w+)\s+\[\s*(\d+)\]\s+'+name+r'$',live,re.M)
+        require(len(hits)==1 and 'JUsb.o' in objects[int(hits[0][1])])
+        require(int(hits[0][0],16)>=(1048576 if name=='_j_log' else 4))
+    print('J26 live hooks and 1 MiB log verified',flush=True)
     require(objects and any('d02_ufs_bind' in line for line in lines)
             and any('d02_ufs_read' in line for line in lines)
             and any('d02_ufs_window' in line for line in lines))

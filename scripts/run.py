@@ -285,12 +285,17 @@ def integrate(core,board):
         check(not dst.exists() and not dst.is_symlink())
         shutil.copyfile(scripts/name,dst)
     offline(board)
-    for folder,source in ((core,'J-usb-core.patch'),(board,'J-usb-device.patch')):
+    for folder,source in ((core,'J-usb-core.patch'),(board,'J-usb-device.patch'),(board,'J26.patch')):
         print('BEGIN',source,flush=True)
         for flags in (['--check'],[]):
             subprocess.run(['git','-C',str(folder),'apply','--whitespace=nowarn',*flags,str(scripts/source)],check=True)
         print('END',source,'exit=0',flush=True)
     check((board/'patches/xnu/series').read_text('utf8').splitlines().count('../xnu-12377/j-d02-usb-panic.patch')==1)
+    series=(board/'patches/xnu/series').read_text('utf8').splitlines()
+    early='../xnu-12377/j-d02-early-log.patch'
+    check(series.count(early)==1 and series.index(early)==series.index('../xnu-12377/j-d02-usb-panic.patch')+1)
+    check('d02_usb_log_char(c);' in (board/'patches/xnu'/early).read_text('utf8'))
+    check('d02_usb_armed();' in (board/'drivers/ArmCpu/D02Runtime.inc').read_text('utf8'))
     # The non-bootable RELEASE layout reference links ArmCpu but omits source storage.
     ref=core/'scripts/build-fileset-release-reference.py'
     check(digest(ref)=='24cb62e5d7aae2a93b699e801f89b1aa2b6398f75d908024f0705c138a636e3d')
@@ -300,6 +305,7 @@ def integrate(core,board):
     shim="""    # Comparison link only. Never add this file to an archive.
     glue=output/'d02-layout-only.c'
     glue.write_text('void d02_usb_request_stop(void){} void d02_usb_stop(void){} '
+                    'void d02_usb_armed(void){} void d02_usb_log_char(char c){(void)c;} '
                     'int d02_usb_panic_ready(void){return 0;} void d02_usb_panic(const char *s){(void)s;}')
     ios=subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
     subprocess.run(['xcrun','clang','-arch','arm64e','-mkernel','-isysroot',ios,'-c',

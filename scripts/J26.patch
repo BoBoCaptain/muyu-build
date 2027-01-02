@@ -1,0 +1,189 @@
+diff --git a/package/JUsb.c b/package/JUsb.c
+--- a/package/JUsb.c
++++ b/package/JUsb.c
+@@ -328,8 +328,24 @@
+ }
+ /* The SMMU refuses a stream it has no entry for (seen on this tablet: SCR0 002E0406). Plan how the USB stream gets through; write nothing. */
++/* log_putc_locked serializes writers. Never print, allocate or touch hardware here. */
++#define J_CAP (1u << 20)
++static char j_log[J_CAP];
++static uint64_t j_bytes;
++static uint32_t j_quiet, j_root;
++static bool j_early;
++void d02_usb_armed(void);
++void d02_usb_log_char(char c);
++void d02_usb_log_char(char c)
++{
++    if (__atomic_load_n(&j_quiet,__ATOMIC_RELAXED)) return;
++    uint64_t n=__atomic_load_n(&j_bytes,__ATOMIC_RELAXED);
++    __atomic_store_n(&j_log[n & (J_CAP-1)],c,__ATOMIC_RELAXED);
++    __atomic_store_n(&j_bytes,n+1,__ATOMIC_RELEASE);
++}
++
+ static const char *
+ uc_look_smmu(void)
+ {
+-	uint32_t matches = 0, used[4] = {0, 0, 0, 0}, spare = ~0u;
++	uint32_t matches = 0, used[4] = {0, 0, 0, 0}, spare = ~0u, free_count = 0, ufs_match = 0;
+ 	if (!uc_map(UC_SMMU)) {
+ 		return "SMMU not mapped";
+@@ -349,8 +365,12 @@
+ 		uint32_t smr = uc_rd(UC_SMMU, SM_SMR(i)), s2cr;
+ 		if (!(smr >> 31)) {
++			free_count++;
+ 			spare = spare == ~0u ? i : spare;
+ 			continue;
+ 		}
+ 		s2cr = uc_rd(UC_SMMU, SM_S2CR(i));
++        if (j_early && !((smr ^ 0x60u) & 0x7fff & ~(smr >> 16))) {
++            if (++ufs_match > 1 || ((smr >> 16) & 0x7fff)) return "ambiguous UFS stream";
++        }
+ 		if (((s2cr >> 16) & 3) == 0 && (s2cr & 255) < 128) {
+ 			used[(s2cr & 255) / 32] |= 1u << (s2cr & 31);
+@@ -362,5 +382,13 @@
+ 		}
+ 	}
+-	if (matches > 1) {
++	if (j_early) {
++        /* D02Smmu.h takes the LAST unused SMR and tries the top eight banks.
++         * Leave its full candidate set untouched, including on USB restore. */
++        if (banks < 12 || (!matches && !ufs_match && free_count < 2))
++            return "leave UFS slot and banks free";
++        if (matches && ((uc.sm.s2cr >> 16) & 3) == 0 && (uc.sm.s2cr & 255) >= banks - 8)
++            return "USB restore overlaps UFS candidates";
++    }
++    if (matches > 1) {
+ 		return "two SMMU entries for USB";
+ 	}
+@@ -381,5 +409,5 @@
+ 	}
+ 	/* The last bank belongs to UFS (NativeUfs takes bank 70 of 71): start one below it. */
+-	for (uint32_t b = banks - 2; b > 2 && b + 10 > banks; b--) {
++	for (uint32_t b = banks - (j_early ? 9u : 2u); b > 2 && (j_early || b + 10 > banks); b--) {
+ 		if (!(used[b / 32] >> (b & 31) & 1) && !(uc_rd(UC_SMMU, SM_CB(b)) & 1)) {
+ 			uc.sm.bank = b;
+@@ -805,5 +833,18 @@
+ uc_follow(bool last)
+ {
+-	struct msgbuf *b = msgbufp;
++	if (j_early) {
++        uint64_t n = __atomic_load_n(&j_bytes, __ATOMIC_ACQUIRE);
++        uc.src.ready = 1;
++        uc.src.size = J_CAP;
++        uc.src.buf = j_log;
++        uc.src.stable = uc.src.total = n;
++        uint64_t first = uc_oldest();
++        if (uc.src.sent < first) {
++            uc.src.lost += first - uc.src.sent;
++            uc.src.sent = first;
++        }
++        return true;
++    }
++    struct msgbuf *b = msgbufp;
+ 	uint64_t oldest;
+ 	if (!b || b->msg_magic != 0x063061) {
+@@ -865,7 +906,9 @@
+ 	n = uc_fit(n);
+ 	for (uint32_t i = 0; i < n; i++) {
+-		to[i] = (uint8_t)uc.src.buf[(uc.src.sent + i) % (uint32_t)uc.src.size];
+-	}
+-	if (!uc_send('L', uc.src.sent, n)) {
++		uint32_t pos = (uint32_t)((uc.src.sent + i) % (uint32_t)uc.src.size);
++        to[i] = j_early ? (uint8_t)__atomic_load_n(&j_log[pos], __ATOMIC_RELAXED) : (uint8_t)uc.src.buf[pos];
++	}
++	if (j_early && __atomic_load_n(&j_bytes, __ATOMIC_ACQUIRE) - uc.src.sent >= J_CAP) return false;
++    if (!uc_send('L', uc.src.sent, n)) {
+ 		return false;
+ 	}
+@@ -1436,5 +1479,5 @@
+     (void)arg;(void)result;
+     const char *bad=NULL;
+-    if(!d02_usb_storage_ok())bad="root verification failed";
++    if(!j_early && !d02_usb_storage_ok())bad="root verification failed";
+     if(!bad)bad=uc_look_power();
+     if(!bad)bad=uc_look_core();
+@@ -1444,5 +1487,5 @@
+         uc.state=UC_UP;
+         bad=uc_bring_up();
+-        if(!bad && !d02_usb_storage_ok())bad="root recheck failed";
++        if(!bad && !j_early && !d02_usb_storage_ok())bad="root recheck failed";
+         if(bad)uc_close_report(uc_close(true));
+     }
+@@ -1481,12 +1524,12 @@
+         uc_wait(busy?1000:4000);
+     }
+-    if(__atomic_load_n(&j_request,__ATOMIC_ACQUIRE)!=2 && uc.sm.restored)
++    if((!j_early || __atomic_load_n(&j_root,__ATOMIC_ACQUIRE)) && __atomic_load_n(&j_request,__ATOMIC_ACQUIRE)!=2 && uc.sm.restored)
+         printf("J USB closed whole=%u root_ok=%d\n",uc.whole,d02_usb_storage_ok());
+     thread_terminate(current_thread());
+ }
+-void d02_usb_start(void)
++static void j_launch(bool early)
+ {
+     thread_t thread=NULL;
+-    if(!j_arg("muyu-usbcon",3) || !j_arg("muyu-usblate",2) || !j_arg("usb",0) ||
++    if(!j_arg("muyu-usbcon",3) || !j_arg("muyu-usblate",early ? 3 : 2) || !j_arg("usb",0) ||
+        j_conflict("uke_usb") || j_conflict("qcom-usb-debug") || j_conflict("qcom-usb") ||
+        j_conflict("log") || j_conflict("sheng-log") || j_conflict("data-persist"))return;
+@@ -1495,4 +1538,5 @@
+     if(((midr>>24)&255)!=0x41 || part<0xd80 || part>0xd82)return;
+     if(__atomic_exchange_n(&j_started,1,__ATOMIC_ACQ_REL))return;
++    j_early=early;
+     uc.level=3;
+     (void)PE_parse_boot_argn("muyu-id",&uc.id,sizeof(uc.id));
+@@ -1506,2 +1550,16 @@
+     thread_deallocate(thread);
+ }
++
++void d02_usb_armed(void)
++{
++    if (!j_arg("muyu-usblate",3) || !j_arg("muyu-usbcon",3))
++        __atomic_store_n(&j_quiet,1u,__ATOMIC_RELEASE);
++    else j_launch(true);
++}
++void d02_usb_start(void)
++{
++    /* Called only at D's original verified root milestone. Never re-open. */
++    __atomic_store_n(&j_root,1u,__ATOMIC_RELEASE);
++    if (j_arg("muyu-usblate",3)) return;
++    j_launch(false);
++}
+diff --git a/drivers/ArmCpu/D02Runtime.inc b/drivers/ArmCpu/D02Runtime.inc
+--- a/drivers/ArmCpu/D02Runtime.inc
++++ b/drivers/ArmCpu/D02Runtime.inc
+@@ -3,4 +3,5 @@
+ #include "D02Guard.h"
+ #include "D02Bite.inc"
++extern "C" void d02_usb_armed(void);
+ extern "C" void d02_usb_request_stop(void);
+ namespace d02 {
+@@ -123,4 +124,5 @@
+     thread_deallocate(thread);
+     IOLog("D02 H armed core=200 start=%llu ack=%llu due=%llu hz=19200000 plan=1800 bite=2100 cpu=850 gpu=650/700\n",t,ack,ticket.due);
++    if(!__atomic_load_n(&stopped,__ATOMIC_ACQUIRE))d02_usb_armed();
+ }
+ static void tick(){
+diff --git a/patches/xnu-12377/j-d02-early-log.patch b/patches/xnu-12377/j-d02-early-log.patch
+new file mode 100644
+--- /dev/null
++++ b/patches/xnu-12377/j-d02-early-log.patch
+@@ -0,0 +1,12 @@
++diff --git a/bsd/kern/subr_log.c b/bsd/kern/subr_log.c
++--- a/bsd/kern/subr_log.c
+++++ b/bsd/kern/subr_log.c
++@@ -552,4 +552,8 @@
++ log_putc_locked(struct msgbuf *mbp, char c)
++ {
+++	if (mbp == msgbufp) {
+++		extern void d02_usb_log_char(char);
+++		d02_usb_log_char(c);
+++	}
++ 	mbp->msg_bufc[mbp->msg_bufx++] = c;
++ 	if (mbp->msg_bufx >= mbp->msg_size) {
+diff --git a/patches/xnu/series b/patches/xnu/series
+--- a/patches/xnu/series
++++ b/patches/xnu/series
+@@ -267,2 +267,3 @@
+ ../xnu-12377/uke-vm-align-16k.patch
+ ../xnu-12377/j-d02-usb-panic.patch
++../xnu-12377/j-d02-early-log.patch
