@@ -24,7 +24,14 @@ def instrument(core):
             (output.parent / 'assembly.json').write_text(json.dumps(record_inputs))
             shutil.copyfile(kernel, output.parent / 'native.macho')
 """
-    updated=src.replace(marker,body+marker)
+    final="    build_archives(ctx, env)\n"
+    require(src.count(final)==1)
+    hook="""    link_map=ctx.tree / 'd02-final.map'
+    if link_map.exists():
+        raise ValueError('stale link map')
+    env['XNU_EXTRA_LD_ARCHIVES']=env.get('XNU_EXTRA_LD_ARCHIVES','')+' -Wl,-map,'+str(link_map)
+"""
+    updated=src.replace(final,final+hook).replace(marker,body+marker)
     compile(updated,'kernel.py','exec')
     p.write_text(updated,'utf8')
 
@@ -34,6 +41,73 @@ def check_symbols(symbols):
         for suffix in ('','_size'):
             require(symbols.count(name+suffix)==1)
 
+def link_evidence(out, native):
+    """Keep final ld object indices. Input lists are supplementary, not a live-object verdict."""
+    tree=out/'tree'
+    src=tree/'d02-final.map'
+    require(src.is_file() and not src.is_symlink() and 0<src.stat().st_size<256*1024*1024)
+    image=tree/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf'
+    require(digest(image)==digest(native))
+    lines=src.read_text('utf8').splitlines()
+    require(sum(x.startswith('# Path:') for x in lines)==1 and '# Object files:' in lines and '# Symbols:' in lines)
+    objects={}
+    normalized=[]
+    section=False
+    def base(x):
+        x=x.strip()
+        # ld-prime path may be lib.a[23](member.o) or lib.a(member.o)
+        m=re.fullmatch(r'(.*\.a(?:\[\d+\])?)\((.+)\)',x)
+        if m:return Path(m[1]).name+'('+Path(m[2]).name+')'
+        return Path(x).name
+    for line in lines:
+        if line.startswith('# Path:'):
+            target=base(line[7:])
+            require(target.startswith('mach.development.bcm2837'))
+            line='# Path: '+target
+        if line.startswith('# '):section=line=='# Object files:'
+        if section and not line.startswith('#') and line.strip():
+            m=re.fullmatch(r'\s*\[\s*(\d+)\]\s+(.+)',line)
+            require(m is not None)
+            i=int(m[1])
+            require(i not in objects)
+            objects[i]=base(m[2])
+            line='[{:3d}] {}'.format(i,objects[i])
+        line=re.sub(r'/(?:Users|home|private/var|Volumes|var/folders|tmp)/[^\s]*?/(?![^\s]*/)', '<build>:',line)
+        normalized.append(line)
+    require(objects and any('d02_ufs_bind' in line for line in lines)
+            and any('d02_ufs_read' in line for line in lines)
+            and any('d02_ufs_window' in line for line in lines))
+    files={}
+    files['link.map']=out/'kernel/link.map'
+    files['objects.txt']=out/'kernel/objects.txt'
+    files['inputs.json']=out/'kernel/inputs.json'
+    lists=[]
+    objdir=image.parent
+    for p in sorted(objdir.rglob('*.filelist')):
+        if p.is_file() and not p.is_symlink() and p.stat().st_size<32*1024*1024:
+            entries=[base(x) for x in p.read_text('utf8').splitlines() if x.strip()]
+            lists.append({'name':p.name,'entries':entries})
+    archives=[]
+    require((tree/'d02-final.inputs').is_file() and not (tree/'d02-final.inputs').is_symlink())
+    for line in (tree/'d02-final.inputs').read_text().splitlines():
+        if not line.startswith('-Wl,-force_load,'):continue
+        p=Path(line.split(',',2)[2])
+        if not p.is_absolute():p=tree/p
+        if not p.is_file() or not p.resolve().is_relative_to(tree.resolve()) or p.suffix!='.a':continue
+        members=subprocess.check_output(['xcrun','ar','-t',str(p)],text=True,stderr=subprocess.PIPE)
+        archives.append({'name':p.name,'members':[base(x) for x in members.splitlines() if x.strip()]})
+    record={'native_sha256':digest(native),'kernel_sha256':digest(native.parent/'kernel.macho'),
+            'ld_objects':len(objects),'force_load_inputs':archives,'filelists':lists}
+    for name,body in [('link.map','\n'.join(normalized)+'\n'),
+                      ('objects.txt',''.join(f'{i}\t{x}\n' for i,x in objects.items())),
+                      ('inputs.json',json.dumps(record,sort_keys=True))]:
+        require(not re.search(r'/(?:Users|home|private/var|Volumes|var/folders|tmp)/',body))
+        with files[name].open('x',encoding='utf8') as fp:fp.write(body)
+        print(name,'SHA256',digest(files[name]),flush=True)
+    print('LINK object rows',len(objects),'archives',len(archives),'filelists',len(lists),flush=True)
+    return files
+
+
 def pack(out,work,versions):
     root=out/'kernel'
     native=root/'native.macho'
@@ -42,6 +116,9 @@ def pack(out,work,versions):
         require(p.resolve().is_relative_to(out.resolve()) and not p.is_symlink() and p.is_file() and p.stat().st_size>0)
     obj=json.loads(files['assembly.json'].read_text())
     require(obj['native_sha256']==digest(native))
+    args=obj['adt_input']['payload']['kernel_args']
+    require(not any(x.lstrip('-').split('=')[0] in ('no-lc','native-ufs-allow-unverified') for x in args))
+    require(all(args.count(x)==1 for x in ('muyu-ro-root=1','native-source-storage=0','native-ufs-root=0','data-persist=0')))
     require(all(obj['argv'].count(x)==1 for x in ['$NATIVE','$CACHE','$TOOL','$OUTPUT']))
     require(all(not x.startswith('/') and not re.search(r'[\\/](Users|home)[\\/]',x) for x in obj['argv']))
     require(all(re.fullmatch('[a-f0-9]{40}',versions[k]) for k in ('device','core','build')))
@@ -53,6 +130,7 @@ def pack(out,work,versions):
         require(raw.count(('UKEFW_'+role+'_SLOT0\0').encode())==1)
     files['versions.json']=work/'versions.json'
     files['versions.json'].write_text(json.dumps(versions,sort_keys=True))
+    files.update(link_evidence(out,native))
     sums=''.join(digest(p)+'  '+name+'\n' for name,p in files.items())
     files['SHA256SUMS']=work/'SHA256SUMS'
     files['SHA256SUMS'].write_bytes(sums.encode())

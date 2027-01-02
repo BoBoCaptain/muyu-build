@@ -285,6 +285,16 @@ def integrate(core,board):
         check(not dst.exists() and not dst.is_symlink())
         shutil.copyfile(scripts/name,dst)
     offline(board)
+    record="""  if [[ "$KERNEL_EXTRA_ARCHIVES" == *"d02-final.map"* ]]; then
+    printf '%s\\n' $KERNEL_EXTRA_ARCHIVES > "$ROOT/d02-final.inputs"
+  fi
+"""
+    for folder in (board,core):
+        baseline=folder/'scripts/build-xnu-4k-baseline.sh'
+        content=baseline.read_text('utf8')
+        anchor='  EXTRA_MAKE_ARGS+=("LD_KERNEL_ARCHIVES=$KERNEL_EXTRA_ARCHIVES")'
+        check(content.count(anchor)==1)
+        baseline.write_text(content.replace(anchor,record+anchor),encoding='utf8')
     spec=tomllib.loads((board/'board.toml').read_text(encoding='utf8'))
     payload=spec['payload']
     for flag in ('muyu-ro-root=1','native-source-storage=0','native-ufs-root=0','data-persist=0','log=0','sheng-log=0'):
