@@ -1,8 +1,13 @@
 """Capture prelink inputs for the encrypted D02 bundle only."""
 from pathlib import Path
 import hashlib,json,subprocess,shutil,re,tarfile
+def ld_lines(path):
+    # ld can emit raw literal bytes. Escape invalid bytes without losing the record.
+    raw=path.read_bytes()
+    lines=raw.decode('utf8','backslashreplace').split('\n')
+    return [re.sub(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]',lambda m:ascii(m[0])[1:-1],x.rstrip('\r')) for x in lines]
 def require(ok):
-    if not ok: raise ValueError('assembly check failed')
+    if not ok: raise ValueError('assembly check failed at line %d' % __import__('sys')._getframe(1).f_lineno)
 def digest(path):
     h=hashlib.sha256()
     with path.open('rb') as f:
@@ -48,7 +53,7 @@ def link_evidence(out, native):
     require(src.is_file() and not src.is_symlink() and 0<src.stat().st_size<256*1024*1024)
     image=tree/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf'
     require(digest(image)==digest(native))
-    lines=src.read_text('utf8').splitlines()
+    lines=ld_lines(src)
     require(sum(x.startswith('# Path:') for x in lines)==1 and '# Object files:' in lines and '# Symbols:' in lines)
     objects={}
     normalized=[]
@@ -85,7 +90,7 @@ def link_evidence(out, native):
     objdir=image.parent
     for p in sorted(objdir.rglob('*.filelist')):
         if p.is_file() and not p.is_symlink() and p.stat().st_size<32*1024*1024:
-            entries=[base(x) for x in p.read_text('utf8').splitlines() if x.strip()]
+            entries=[base(x) for x in ld_lines(p) if x.strip()]
             lists.append({'name':p.name,'entries':entries})
     archives=[]
     require((tree/'d02-final.inputs').is_file() and not (tree/'d02-final.inputs').is_symlink())
@@ -94,7 +99,7 @@ def link_evidence(out, native):
         p=Path(line.split(',',2)[2])
         if not p.is_absolute():p=tree/p
         if not p.is_file() or not p.resolve().is_relative_to(tree.resolve()) or p.suffix!='.a':continue
-        members=subprocess.check_output(['xcrun','ar','-t',str(p)],text=True,stderr=subprocess.PIPE)
+        members=subprocess.check_output(['xcrun','ar','-t',str(p)],text=True,errors='backslashreplace',stderr=subprocess.PIPE)
         archives.append({'name':p.name,'members':[base(x) for x in members.splitlines() if x.strip()]})
     record={'native_sha256':digest(native),'kernel_sha256':digest(native.parent/'kernel.macho'),
             'ld_objects':len(objects),'force_load_inputs':archives,'filelists':lists}
@@ -123,7 +128,7 @@ def pack(out,work,versions):
     require(all(not x.startswith('/') and not re.search(r'[\\/](Users|home)[\\/]',x) for x in obj['argv']))
     require(all(re.fullmatch('[a-f0-9]{40}',versions[k]) for k in ('device','core','build')))
     require(re.fullmatch('[0-9]+',versions['run']) and versions['cpu'] in ('arm64','x86_64'))
-    symbols=subprocess.check_output(['xcrun','nm','-j','-U',native],text=True).splitlines()
+    symbols=subprocess.check_output(['xcrun','nm','-j','-U',native],text=True,errors='backslashreplace').splitlines()
     check_symbols(symbols)
     raw=native.read_bytes()
     for role in ('GMU','SQE','ZAP'):
