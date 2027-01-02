@@ -291,6 +291,25 @@ def integrate(core,board):
             subprocess.run(['git','-C',str(folder),'apply','--whitespace=nowarn',*flags,str(scripts/source)],check=True)
         print('END',source,'exit=0',flush=True)
     check((board/'patches/xnu/series').read_text('utf8').splitlines().count('../xnu-12377/j-d02-usb-panic.patch')==1)
+    # The non-bootable RELEASE layout reference links ArmCpu but omits source storage.
+    ref=core/'scripts/build-fileset-release-reference.py'
+    check(digest(ref)=='24cb62e5d7aae2a93b699e801f89b1aa2b6398f75d908024f0705c138a636e3d')
+    original=ref.read_text('utf8')
+    point="    (output/f'{mode}-command.json').write_text"
+    check(original.count(point)==1)
+    shim="""    # Comparison link only. Never add this file to an archive.
+    glue=output/'d02-layout-only.c'
+    glue.write_text('void d02_usb_request_stop(void){} void d02_usb_stop(void){} '
+                    'int d02_usb_panic_ready(void){return 0;} void d02_usb_panic(const char *s){(void)s;}')
+    ios=subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
+    subprocess.run(['xcrun','clang','-arch','arm64e','-mkernel','-isysroot',ios,'-c',
+                    '-o',str(glue.with_suffix('.o')),str(glue)],check=True)
+    idx=next(i for i,v in enumerate(args) if v.startswith('LD_KERNEL_ARCHIVES='))
+    args[idx]+=' '+str(glue.with_suffix('.o'))
+"""
+    revised=original.replace(point,shim+point)
+    compile(revised,'layout','exec')
+    ref.write_text(revised,'utf8')
     cpu=board/'drivers/ArmCpu/ArmCpu.cpp'
     text=cpu.read_text('utf8')
     marker='static void configureBootSpiIpis (uintptr_t dist)\n{\n  const ml_topology_info_t *topology = ml_get_topology_info ();'

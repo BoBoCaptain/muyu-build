@@ -80,6 +80,8 @@ def link_evidence(out, native):
         # Also redact embedded literals, including single-component paths and spaces.
         line=re.sub(r'/(?:Users|home|private/var|Volumes|var/folders|tmp)/[^\n]*','<build>',line)
         normalized.append(line)
+    require(not any('d02-layout-only' in x for x in lines))
+    require(any('JUsb.o' in x for x in objects.values()))
     require(objects and any('d02_ufs_bind' in line for line in lines)
             and any('d02_ufs_read' in line for line in lines)
             and any('d02_ufs_window' in line for line in lines))
