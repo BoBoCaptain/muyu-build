@@ -5,7 +5,7 @@ diff --git a/package/JUsb.c b/package/JUsb.c
  }
  /* The SMMU refuses a stream it has no entry for (seen on this tablet: SCR0 002E0406). Plan how the USB stream gets through; write nothing. */
 +/* log_putc_locked serializes writers. Never print, allocate or touch hardware here. */
-+#define J_CAP (1u << 20)
++#define J_CAP (1u << 19)
 +static char j_log[J_CAP];
 +static uint64_t j_bytes;
 +static uint32_t j_quiet, j_root;
