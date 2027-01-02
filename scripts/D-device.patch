@@ -285,7 +285,7 @@ diff --git a/package/D02Root.cpp b/package/D02Root.cpp
 new file mode 100644
 --- /dev/null
 +++ b/package/D02Root.cpp
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,321 @@
 +// SPDX-License-Identifier: MIT
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IODeviceTreeSupport.h>
@@ -374,6 +374,8 @@ new file mode 100644
 +            SHA256_Update(&sum,tmp,count);SHA384_Update(&env,tmp,count);
 +            for(Q j=0;j<count;j+=P)if(!hash(tmp+j,P,tree+(at+j)/128))return false;
 +            at+=count;
++            if(!(at&((32ULL<<20)-1)) || at==t)
++                IOLog("D02 table win=%u KiB=%u/%u\n",id+4,U(at>>10),U(t>>10));
 +        }
 +        B actual[32];SHA256_Final(actual,&sum);SHA384_Final(digest,&env);
 +        if(memcmp(actual,h+88,32) || !seal(tree,t/128))return false;
@@ -470,37 +472,45 @@ new file mode 100644
 +        bool ok=restore(shadow,*this,b,snap.size-P);IOFree(p,snap.size);return ok;
 +    }
 +    bool prepare(){
-+        if(verified_root_policy_count!=3)return false;
++        auto reject=[](const char *code,U image){
++            IOLog("D02 prepare FAIL %s image=%u\n",code,image);
++            return false;
++        };
++        if(verified_root_policy_count!=3)return reject("P01-policy",0);
 +        Q n=0;
 +        const B *volumeHash=bind+8,*bitHash=bind+40,*tableHash=bind+72;
 +        auto *local=bind+416;
-+        if(!matchHash(local,111,volumeHash) || local[36] || local[73] || local[110])return false;
++        if(!matchHash(local,111,volumeHash) || local[36] || local[73] || local[110])return reject("P02-volumes",0);
 +        volumes=reinterpret_cast<const char *>(local);
 +        bits=ownerObject("D02WriteMap",bitBytes,bitBytes,n);
-+        if(!bits || !matchHash(bits,n,bitHash))return false;
++        if(!bits || !matchHash(bits,n,bitHash))return reject("P03-wmap",0);
 +        auto *proof=ownerObject("D02OwnerLayout",544+38400,544+40960,n);
-+        if(!proof)return false;
++        if(!proof)return reject("P04-owner",0);
 +        body=proof+544;n-=544;
 +        vr_view v{};const Q geometry[]={end,iscAt,iscN,mainAt,mainN,512};
 +        if(vr_open_header(proof,544,verified_root_key,3,&vr_xnu_crypto,&v)!=VR_OK ||
 +           v.image_bytes!=n || v.block_count!=10 || !matchHash(body,n,v.image_sha256) ||
-+           memcmp(body,"V31DISK1",8) || memcmp(body+8,geometry,sizeof(geometry)) || memcmp(body+56,v.volume_uuid,16))return false;
-+        if(memcmp(body+256+88,tableHash,32))return false;
++           memcmp(body,"V31DISK1",8) || memcmp(body+8,geometry,sizeof(geometry)) || memcmp(body+56,v.volume_uuid,16))return reject("P05-layout",0);
++        if(memcmp(body+256+88,tableHash,32))return reject("P06-tablehash",0);
 +        D02Port p{};
-+        if(!startPort(storage,p,bind)){IOLog("D02 UFS takeover failed\n");return false;}
++        if(!startPort(storage,p,bind)){IOLog("D02 UFS takeover failed\n");return reject("P07-port",0);}
 +        IOLog("D02 UFS READ10 bound=9\n");
-+        B *tmp=allocate(131072);if(!tmp)return false;
++        B *tmp=allocate(131072);if(!tmp)return reject("P08-alloc",0);
 +        const unsigned start[]={256,1344,1888,800};
 +        for(U j=0;j<4;j++){
 +            const B *h=body+start[j];
 +            if(j<3 && (verified_root_policies[j].manifestBytes!=544 || !verified_root_policies[j].manifest ||
-+                       memcmp(verified_root_policies[j].manifest,h,544)))return false;
-+            if(!images[j].init(j,h,tmp) || !verified(j,0) || memcmp(buf+32,"NXSB\0\x10\0\0",8) ||
-+               word(buf+40)!=lengths[j]/P || (j==3 && memcmp(buf+72,body+88,16)))return false;
-+            for(U i=0;i<j;i++)if(!strcmp(images[i].uuid,images[j].uuid))return false;
++                       memcmp(verified_root_policies[j].manifest,h,544)))return reject("P09-manifest",j);
++            if(!images[j].init(j,h,tmp))return reject("P10-table",j);
++            if(!verified(j,0))return reject("P11-page0",j);
++            if(memcmp(buf+32,"NXSB\0\x10\0\0",8) ||
++               word(buf+40)!=lengths[j]/P || (j==3 && memcmp(buf+72,body+88,16)))return reject("P12-NXSB",j);
++            for(U i=0;i<j;i++)if(!strcmp(images[i].uuid,images[j].uuid))return reject("P13-duplicate",j);
 +        }
 +        IOFree(tmp,131072);
-+        return checkpoint(n,bind+104) && intact();
++        if(!checkpoint(n,bind+104))return reject("P14-preboot",0);
++        if(!intact())return reject("P15-guard",0);
++        return true;
 +    }
 +};
 +static DiskIO disk{};
