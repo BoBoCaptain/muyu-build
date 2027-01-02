@@ -285,6 +285,31 @@ def integrate(core,board):
         check(not dst.exists() and not dst.is_symlink())
         shutil.copyfile(scripts/name,dst)
     offline(board)
+    for folder,source in ((core,'J-usb-core.patch'),(board,'J-usb-device.patch')):
+        print('BEGIN',source,flush=True)
+        for flags in (['--check'],[]):
+            subprocess.run(['git','-C',str(folder),'apply','--whitespace=nowarn',*flags,str(scripts/source)],check=True)
+        print('END',source,'exit=0',flush=True)
+    check((board/'patches/xnu/series').read_text('utf8').splitlines().count('../xnu-12377/j-d02-usb-panic.patch')==1)
+    cpu=board/'drivers/ArmCpu/ArmCpu.cpp'
+    text=cpu.read_text('utf8')
+    marker='static void configureBootSpiIpis (uintptr_t dist)\n{\n  const ml_topology_info_t *topology = ml_get_topology_info ();'
+    check(text.count(marker)==1)
+    guard="""
+  // LIZ selects the matching ADT before signing. Never truncate a live topology.
+  unsigned requested = 7, primeSlot = 6;
+  PE_parse_boot_argn ("d02-cpus", &requested, sizeof (requested));
+  PE_parse_boot_argn ("edge-prime-cpu", &primeSlot, sizeof (primeSlot));
+  if ((requested != 4 && requested != 7) || topology->num_cpus != requested ||
+      primeSlot != requested - 1) { panic ("D02: CPU profile mismatch"); }
+  const unsigned expected[] = {0, 0x100, 0x300, 0x400, 0x500, 0x600, 0x700};
+  for (unsigned j = 0; j < requested; ++j) {
+    unsigned affinity = expected[j == requested - 1 ? 6 : j];
+    if (topology->cpus[j].phys_id != affinity || ml_get_cpu_number (affinity) != static_cast<int> (j))
+      panic ("D02: unexpected CPU affinity");
+  }
+"""
+    cpu.write_text(text.replace(marker,marker+guard),'utf8')
     record="""  if [[ "$KERNEL_EXTRA_ARCHIVES" == *"d02-final.map"* ]]; then
     printf '%s\\n' $KERNEL_EXTRA_ARCHIVES > "$ROOT/d02-final.inputs"
   fi

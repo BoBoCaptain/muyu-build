@@ -1,0 +1,1654 @@
+diff --git a/package/UkeSleep.cpp b/package/UkeSleep.cpp
+--- a/package/UkeSleep.cpp
++++ b/package/UkeSleep.cpp
+@@ -69,2 +69,3 @@
+ 
++extern "C" void d02_usb_stop(void);
+ int ukeHaltRestart(unsigned int type) {
+@@ -76,2 +77,3 @@
+         printf("UKE POWER: halt via PSCI SYSTEM_OFF\n");
++        d02_usb_stop();
+         __asm__ volatile("msr daifset, #0xf\n\tdsb sy\n\tisb" ::: "memory");
+@@ -87,2 +89,3 @@
+         printf("UKE POWER: restart via PSCI SYSTEM_RESET\n");
++        d02_usb_stop();
+         __asm__ volatile("msr daifset, #0xf\n\tdsb sy\n\tisb" ::: "memory");
+diff --git a/drivers/ArmCpu/D02Runtime.inc b/drivers/ArmCpu/D02Runtime.inc
+--- a/drivers/ArmCpu/D02Runtime.inc
++++ b/drivers/ArmCpu/D02Runtime.inc
+@@ -3,4 +3,5 @@
+ #include "D02Guard.h"
+ #include "D02Bite.inc"
++extern "C" void d02_usb_request_stop(void);
+ namespace d02 {
+ struct alignas(128) Ticket { T due; volatile T ack; };
+@@ -46,4 +47,6 @@
+     __atomic_store_n(&reading,(!(s.seen&CpuMask)||!(s.seen&GpuMask))?1u:0u,__ATOMIC_RELEASE);
+     d02_evidence[4]=d02_evidence[4]+1;
++    // Post to the USB worker only. Never wait here or in halt(), even on timeout.
++    if(now>=state.start && now-state.start>=Plan-2*Hz)d02_usb_request_stop();
+     if(!wasOff && state.off)IOLog("D02 H GPU submissions OFF gpu=%u\n",s.gpu);
+     if(!wasLow && state.low)IOLog("D02 H cap=1 gpu=%u\n",s.gpu);
+diff --git a/package/D02Root.cpp b/package/D02Root.cpp
+--- a/package/D02Root.cpp
++++ b/package/D02Root.cpp
+@@ -292,2 +292,13 @@
+ }
++extern "C" void d02_usb_start(void);
++extern "C" int d02_usb_storage_ok(void);
++extern "C" int d02_usb_storage_ok(void){
++    if(!disk.armed || !disk.lock)return 0;
++    IOLockLock(disk.lock);
++    const bool ok=!disk.shadow.dead && disk.intact() && disk.verified(0,0) && disk.intact();
++    if(!ok)disk.shadow.dead=true;
++    IOLockUnlock(disk.lock);
++    return ok?1:0;
++}
++
+ extern "C" bool d02_publish(IOService *p){
+@@ -308,2 +319,3 @@
+     disk.armed=true;
++    d02_usb_start();
+     for(auto *d:roots)d->registerService();
+diff --git a/scripts/patch-xnu-entry-probe.py b/scripts/patch-xnu-entry-probe.py
+--- a/scripts/patch-xnu-entry-probe.py
++++ b/scripts/patch-xnu-entry-probe.py
+@@ -225,6 +225,6 @@
+     # normal panic funnel (which used to call it) is redirected to this screen.
+-    flush = symbols.get('_uke_panic_flush')
++    flush = symbols.get('_d02_usb_panic')  # USB only, no persistent staging
+     if flush is not None:
+         if flush % 4 or not any(base <= flush < base + size for base, size, _, _ in SEGMENTS):
+-            raise SystemExit('Invalid _uke_panic_flush')
++            raise SystemExit('Invalid _d02_usb_panic')
+         definitions.append(f'-DUKE_PANIC_FLUSH={flush:#x}UL')
+diff --git a/patches/xnu/series b/patches/xnu/series
+--- a/patches/xnu/series
++++ b/patches/xnu/series
+@@ -266,2 +266,3 @@
+ # >=16 KB non-fixed userland VM_FLAGS_ANYWHERE mappings on 4 KB hardware-page ARM64.
+ ../xnu-12377/uke-vm-align-16k.patch
++../xnu-12377/j-d02-usb-panic.patch
+diff --git a/patches/xnu-12377/j-d02-usb-panic.patch b/patches/xnu-12377/j-d02-usb-panic.patch
+new file mode 100644
+--- /dev/null
++++ b/patches/xnu-12377/j-d02-usb-panic.patch
+@@ -0,0 +1,24 @@
++diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
++--- a/osfmk/kern/debug.c
+++++ b/osfmk/kern/debug.c
++@@ -1275,3 +1275,20 @@
++ 	iotrace_disable();
++ 
+++	/* Hook before the debugger can freeze the live USB worker. */
+++	{
+++		extern int d02_usb_panic_ready(void);
+++		extern void d02_usb_panic(const char *);
+++		static unsigned int j_entered;
+++		if (d02_usb_panic_ready() && !__atomic_exchange_n(&j_entered, 1u, __ATOMIC_ACQ_REL)) {
+++			char text[512] = {0};
+++			if (panic_args && panic_format_str) {
+++				va_list copy;
+++				va_copy(copy, *panic_args);
+++				(void)vsnprintf(text, sizeof(text), panic_format_str, copy);
+++				va_end(copy);
+++			}
+++			d02_usb_panic(text);
+++		}
+++	}
+++
++ 	/* call machine-layer panic handler */
+diff --git a/package/JUsb.c b/package/JUsb.c
+new file mode 100644
+--- /dev/null
++++ b/package/JUsb.c
+@@ -0,0 +1,1487 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * MUYU (Xiaomi Pad 7 Pro, SM8635) USB log console: sends the kernel messages to a computer over the USB-C cable. OUTPUT ONLY.
++ *
++ * Adapted from OPPO-Pad-Mini-macOS-Release, commit 0ac6a21f14c10ac319b7611308c6deb39d94c013,
++ *   board/opd2515/patches/xnu/0006-sm8845-dwc3-usb-cdc-console.patch (bsd/dev/sm8845_usbcon.c) and the reconnect idea of 0016,
++ * whose header says: "Adapted from UniXNU-iceland hakios_iceland_usbcon.c & UniXNU-piano PianoDwc3 (BSD-2-Clause-Patent)".
++ *   Copyright (c) 2026, UniXNU contributors. All rights reserved.
++ *   Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.
++ * The SMMU part follows drivers/NativeUfs/SmmuTakeover.h of UniXNU (BSD-2-Clause-Patent). License text: LICENSE in this directory.
++ *
++ * Taken out on purpose, not one line kept: SPMI and PMIC access, restart reasons, restart commands, PSCI, the command monitor and its
++ * hooks, the network function, host mode and power management changes. The bulk OUT endpoint is only described (the Windows serial driver
++ * wants one); no receive buffer is ever given to the controller, so the computer cannot send anything to it.
++ *
++ * D02 upstream: MU1 live + terminal on one connection. Off unless explicitly selected.
++ * One owner, USB 2 peripheral only. No write path to a disk, PRAM or an OUT data endpoint.
++ */
++#ifndef MUYU_USBCON_HOST
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++#include <stdarg.h>
++#include <string.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/misc_protos.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <vm/vm_kern_xnu.h>
++#include <kern/kalloc.h>
++extern int vsnprintf(char *,size_t,const char *,va_list) __attribute__((format(printf,3,0)));
++#endif
++#ifdef MUYU_USBCON_HOST
++#include "host8.h"
++#else
++extern uint64_t kvtophys(vm_offset_t va);
++struct msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};       /* bsd/sys/msgbuf.h */
++extern struct msgbuf *msgbufp;
++#define UC_RAW_RD(w, off)    (*(volatile uint32_t *)(uc.win[w] + (off)))
++#define UC_RAW_WR(w, off, v) (*(volatile uint32_t *)(uc.win[w] + (off)) = (v))
++#endif
++void d02_usb_start(void);
++void d02_usb_panic(const char *);
++void d02_usb_stop(void);
++void d02_usb_request_stop(void);
++extern int d02_usb_storage_ok(void);
++/* ---- where things are ---- */
++enum {UC_GCC, UC_DWC, UC_QS, UC_SMMU, UC_WINS};
++static const struct {uint64_t pa; uint32_t bytes;} uc_where[UC_WINS] = {
++	{0x00139000ULL, 0x1000},        /* GCC page with the USB controller's clocks and power switch: only read */
++	{0x0a60c000ULL, 0x1000},        /* DWC3 global and device registers; offsets below are from 0xc000 */
++	{0x0a6f8000ULL, 0x1000},        /* QSCRATCH, 0x800 and up */
++	{0x15000000ULL, 0xd0000},       /* the system SMMU, the same window NativeUfs uses */
++};
++#define GCC_BCR       0x000u
++#define GCC_GDSCR     0x004u
++#define GCC_GDSCFG    0x008u
++static const uint16_t uc_clocks[5] = {0x018, 0x024, 0x028, 0x088, 0x08c};      /* master, sleep, mock_utmi, cfg_noc, aggre */
++
++#define GCTL          0x110u
++#define GSNPSID       0x120u
++#define GHWPARAMS0    0x140u
++#define GHWPARAMS1    0x144u
++#define GHWPARAMS7    0x15cu
++#define GUSB2PHYCFG   0x200u
++#define GUSB3PIPECTL  0x2c0u
++#define GEVNTADRLO    0x400u
++#define GEVNTADRHI    0x404u
++#define GEVNTSIZ      0x408u
++#define GEVNTCOUNT    0x40cu
++#define DCFG          0x700u
++#define DCTL          0x704u
++#define DEVTEN        0x708u
++#define DSTS          0x70cu
++#define DALEPENA      0x720u
++#define DEPCMD(n)     (0x80cu + 16u * (n))
++#define UC_RUN_STOP   (1u << 31)
++#define UC_CSFTRST    (1u << 30)
++#define UC_HALTED     (1u << 22)
++#define UC_CMDACT     (1u << 10)
++#define UC_FORCERM    (1u << 11)
++#define UC_EVMASK     (1u << 31)
++#define UC_PHY_IDLE   ((1u << 6) | (1u << 8))         /* GUSB2PHYCFG: SUSPHY, ENBLSLPM */
++#define UC_PIPE_IDLE  (1u << 17)                      /* GUSB3PIPECTL: SUSPHY */
++
++#define QS_GENERAL    0x808u
++#define QS_HS_PHY     0x810u
++#define UC_PIPE_OFF   (1u << 8)                       /* PIPE_UTMI_CLK_DIS */
++#define UC_PIPE_UTMI  ((1u << 0) | (1u << 3))         /* PIPE_UTMI_CLK_SEL, PIPE3_PHYSTATUS_SW */
++#define UC_SESSION    ((1u << 20) | (1u << 28))       /* VBUS valid, chosen by software */
++
++#define UC_SID        0x40u
++#define SM_SMR(n)     (0x800u + 4u * (n))
++#define SM_S2CR(n)    (0xc00u + 4u * (n))
++#define SM_CBAR(b)    (0x1000u + 4u * (b))
++#define SM_CBA2R(b)   (0x1800u + 4u * (b))
++#define SM_CB(b)      ((uc.sm.pages + (b)) * 4096u)
++
++/* ---- memory the controller reads and writes ---- */
++#define UC_DMA_BYTES  0x10000u
++#define EV_OFF        0x0000u
++#define EV_BYTES      0x1000u
++#define TRB_OFF(p)    (0x1000u + 128u * (p))
++#define SETUP_OFF     0x1800u
++#define ZERO_OFF      0x1880u
++#define EP0_OFF       0x2000u
++#define IN_OFF        0x4000u
++#define UC_HEAD       38u                             /* one frame: header, then at most UC_PAYLOAD bytes */
++#define UC_PAYLOAD    8192u
++#define UC_NPHYS      6u
++#define P_NOTIFY      3u
++#define P_OUT         4u
++#define P_IN          5u
++#define TRB_HWO       (1u << 0)
++#define TRB_LAST      ((1u << 1) | (1u << 10) | (1u << 11))   /* LST, ISP/IMI, IOC */
++
++enum {C_EPCFG = 1, C_XFERRES = 2, C_SETSTALL = 4, C_CLRSTALL = 5, C_START = 6, C_END = 8, C_STARTCFG = 9};
++enum {TRB_NORMAL = 1, TRB_SETUP = 2, TRB_STATUS2 = 3, TRB_STATUS3 = 4, TRB_DATA = 5};
++enum {E_CONTROL = 0, E_BULK = 2, E_INTR = 3};
++enum {PH_IDLE, PH_SETUP, PH_DATA, PH_WAIT_STATUS, PH_STATUS};
++enum {R_STALL, R_NONE, R_IN, R_OUT};
++enum {UC_OFF, UC_LOOK, UC_UP, UC_RUN, UC_DONE, UC_FAIL};
++enum {SM_NOTHING, SM_TAKE, SM_NEW};
++
++/* ---- limits: nothing here waits without an end ---- */
++#define UC_HALT_US    100000u
++/* Shutdown only. Linux v6.12 drivers/usb/dwc3/gadget.c:2422-2458
++ * polls up to 2000 times at 1-2 ms. Keep our own tighter elapsed-time caps. */
++#define UC_CLOSE_US   1000000u
++#define UC_RESET_US   200000u
++#define UC_CMD_US     10000u
++#define UC_PANIC_US   3000000ull
++#define UC_ERRORS     16u
++
++struct uc_ep {uint8_t busy, res; uint64_t since;};
++static struct {
++	uint32_t level, state, in_op, spin, panicked;
++	vm_offset_t win[UC_WINS];
++	const char *why;
++	uint64_t id, start;                     /* start: the clock when this began; two starts of one image differ in it */
++	uint32_t run;
++	/* found */
++	uint32_t snpsid, qs_general, qs_hs, qs_saved, ring;     /* ring: the events come into our memory */
++	struct {uint32_t mode, slot, bank, pages, smr, s2cr, open, done, restored; const char *how;} sm;
++	/* controller */
++	uint8_t *dma;
++	uint64_t dma_pa;
++	uint32_t line, ev_pos;
++	uint8_t phase, data_phys, status_phys, three_stage, configured, address, high_speed, pend_addr, pend_cfg, new_addr, new_cfg, hello, ever;
++	uint8_t marked, confirm, whole;          /* the end mark is out, how often RTS went on after it, everything was received and all given back */
++	uint32_t passes;
++	uint64_t next;                           /* not before this time the next frame */
++	uint16_t mps, line_state;
++	uint64_t ep0_since;
++	uint64_t rest_until;                   /* one budget for event dispatch and all its commands */
++	const char *stop_error;                /* available even in panic, without a console lock */
++	struct uc_ep ep[UC_NPHYS];
++	uint32_t events, resets, connects, setups, stalls, errors, refused, stale, frames;
++	/* what is sent */
++	struct {uint64_t total, stable, sent, lost, floor, from; int size; char *buf; uint32_t ready;} src;
++	} uc;
++
++/* ---- register access ---- */
++static inline void
++uc_dsb(void)
++{
++#ifndef MUYU_USBCON_HOST
++	__asm__ volatile ("dsb sy" : : : "memory");
++#endif
++}
++static uint32_t
++uc_rd(uint32_t w, uint32_t off)
++{
++	return UC_RAW_RD(w, off);
++}
++/* Every register this file may change. Clocks, power switches, the PHY, the PMIC and all other SMMU entries are not in it. */
++static bool
++uc_may_write(uint32_t w, uint32_t off)
++{
++	if (uc.level < 2) {
++		return false;
++	}
++	if (w == UC_DWC) {
++		switch (off) {
++		case GCTL: case GUSB2PHYCFG: case GUSB3PIPECTL: case GEVNTADRLO: case GEVNTADRHI: case GEVNTSIZ: case GEVNTCOUNT:
++		case DCFG: case DCTL: case DEVTEN: case DALEPENA:
++			return true;
++		default:
++			return off >= DEPCMD(0) - 12 && off <= DEPCMD(UC_NPHYS - 1) && !(off & 3);
++		}
++	}
++	if (w == UC_QS) {
++		return off == QS_GENERAL || off == QS_HS_PHY;
++	}
++	if (w == UC_SMMU) {
++		return uc.sm.open && (off == SM_S2CR(uc.sm.slot) || (off == SM_SMR(uc.sm.slot) && uc.sm.mode == SM_NEW) ||
++		       off == SM_CBAR(uc.sm.bank) || off == SM_CBA2R(uc.sm.bank) || off == SM_CB(uc.sm.bank));
++	}
++	return false;
++}
++static void
++uc_wr(uint32_t w, uint32_t off, uint32_t v)
++{
++	if (!uc_may_write(w, off)) {
++		uc.refused++;
++		return;
++	}
++	uc_dsb();
++	UC_RAW_WR(w, off, v);
++	uc_dsb();
++}
++static void
++uc_bits(uint32_t w, uint32_t off, uint32_t clear, uint32_t set)
++{
++	uc_wr(w, off, (uc_rd(w, off) & ~clear) | set);
++}
++static uint64_t
++uc_now(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000;
++}
++/* The thread sleeps for a millisecond or more. After a panic nothing can sleep, so it counts time. */
++static void
++uc_wait(uint32_t us)
++{
++	if (uc.spin) {
++		uint64_t end = uc_now() + us;
++		while (uc_now() < end) {
++			;
++		}
++	} else if (us >= 1000) {
++		delay_for_interval(us / 1000, NSEC_PER_MSEC);
++	} else {
++		delay(us);
++	}
++}
++static bool
++uc_until(uint32_t w, uint32_t off, uint32_t mask, uint32_t want, uint32_t limit, uint32_t step)
++{
++	for (uint32_t t = 0; t < limit; t += step) {
++		if ((uc_rd(w, off) & mask) == want) {
++			return true;
++		}
++		uc_wait(step);
++	}
++	return (uc_rd(w, off) & mask) == want;
++}
++static void
++uc_sync(uint32_t off, uint32_t len)
++{
++#ifndef MUYU_USBCON_HOST
++	uintptr_t a = ((uintptr_t)uc.dma + off) & ~((uintptr_t)uc.line - 1), end = (uintptr_t)uc.dma + off + len;
++	for (; a < end; a += uc.line) {
++		__asm__ volatile ("dc civac, %0" : : "r" (a) : "memory");
++	}
++#else
++	(void)off; (void)len;
++#endif
++	uc_dsb();
++}
++
++static void uc_note(const char *f, ...) __attribute__((__format__(__printf__, 1, 2)));
++static void
++uc_note(const char *f, ...)
++{
++	char line[400];
++	va_list a;
++	va_start(a, f);
++	(void)vsnprintf(line, sizeof(line), f, a);
++	va_end(a);
++	printf("%s", line);
++}
++
++/* ---- step 1: look, write nothing ---- */
++static bool
++uc_map(uint32_t w)
++{
++	if (!uc.win[w]) {
++		uc.win[w] = ml_io_map((vm_offset_t)uc_where[w].pa, uc_where[w].bytes);
++	}
++	return uc.win[w] != 0;
++}
++/* The controller may only be touched while its power and clocks are on: a read without them can stop the whole tablet. */
++static const char *
++uc_look_power(void)
++{
++	uint32_t c[5], off = 0;
++	if (!uc_map(UC_GCC)) {
++		return "clock page not mapped";
++	}
++	uint32_t bcr = uc_rd(UC_GCC, GCC_BCR), sw = uc_rd(UC_GCC, GCC_GDSCR), cfg = uc_rd(UC_GCC, GCC_GDSCFG);
++	for (uint32_t i = 0; i < 5; i++) {
++		c[i] = uc_rd(UC_GCC, uc_clocks[i]);
++		off |= (c[i] >> 31) << i;
++	}
++	uc_note("usbcon: power %08x %08x reset %08x clocks %08x %08x %08x %08x %08x\n", sw, cfg, bcr, c[0], c[1], c[2], c[3], c[4]);
++	if (!(sw >> 31) || !(cfg & (1u << 16))) {
++		return "power is off";
++	}
++	if (bcr & 1) {
++		return "held in reset";
++	}
++	return off ? "a clock is off" : NULL;
++}
++static const char *
++uc_look_core(void)
++{
++	if (!uc_map(UC_DWC) || !uc_map(UC_QS)) {
++		return "controller not mapped";
++	}
++	uc.snpsid = uc_rd(UC_DWC, GSNPSID);
++	uint32_t kind = uc.snpsid >> 16;
++	uc_note("usbcon: core %08x gctl %08x dctl %08x dsts %08x dcfg %08x ep %08x phy %08x pipe %08x\n", uc.snpsid, uc_rd(UC_DWC, GCTL),
++	    uc_rd(UC_DWC, DCTL), uc_rd(UC_DWC, DSTS), uc_rd(UC_DWC, DCFG), uc_rd(UC_DWC, DALEPENA), uc_rd(UC_DWC, GUSB2PHYCFG),
++	    uc_rd(UC_DWC, GUSB3PIPECTL));
++	uc_note("usbcon: general %08x session %08x hw %08x %08x %08x fifo %08x %08x %08x\n", uc_rd(UC_QS, QS_GENERAL), uc_rd(UC_QS, QS_HS_PHY),
++	    uc_rd(UC_DWC, GHWPARAMS0), uc_rd(UC_DWC, GHWPARAMS1), uc_rd(UC_DWC, GHWPARAMS7), uc_rd(UC_DWC, 0x300), uc_rd(UC_DWC, 0x304), uc_rd(UC_DWC, 0x308));
++	return kind == 0x5533 || kind == 0x3331 || kind == 0x3332 ? NULL : "unknown controller";
++}
++static uint32_t
++uc_width(uint32_t code)
++{
++	static const uint8_t bits[6] = {32, 36, 40, 42, 44, 48};
++	return code < 6 ? bits[code] : 0;
++}
++/* The SMMU refuses a stream it has no entry for (seen on this tablet: SCR0 002E0406). Plan how the USB stream gets through; write nothing. */
++static const char *
++uc_look_smmu(void)
++{
++	uint32_t matches = 0, used[4] = {0, 0, 0, 0}, spare = ~0u;
++	if (!uc_map(UC_SMMU)) {
++		return "SMMU not mapped";
++	}
++	uint32_t scr0 = uc_rd(UC_SMMU, 0), id0 = uc_rd(UC_SMMU, 0x20), id1 = uc_rd(UC_SMMU, 0x24), id2 = uc_rd(UC_SMMU, 0x28);
++	uint32_t count = id0 & 255, banks = id1 & 255;
++	uc_note("usbcon: smmu %08x id %08x %08x %08x\n", scr0, id0, id1, id2);
++	if (scr0 & 1) {
++		return "SMMU inactive";
++	}
++	uc.sm.pages = 1u << (((id1 >> 28) & 7) + 1);
++	if (id0 == ~0u || !(id0 & (1u << 27)) || !(id0 & (1u << 30)) || !(id2 & (1u << 12)) || (scr0 & 8) || (id1 >> 31) || !count || count > 128 ||
++	    banks < 4 || banks > 128 || (uc.sm.pages + banks) * 4096 > uc_where[UC_SMMU].bytes) {
++		return "SMMU of another kind";
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t smr = uc_rd(UC_SMMU, SM_SMR(i)), s2cr;
++		if (!(smr >> 31)) {
++			spare = spare == ~0u ? i : spare;
++			continue;
++		}
++		s2cr = uc_rd(UC_SMMU, SM_S2CR(i));
++		if (((s2cr >> 16) & 3) == 0 && (s2cr & 255) < 128) {
++			used[(s2cr & 255) / 32] |= 1u << (s2cr & 31);
++		}
++		if (!((smr ^ UC_SID) & 0x7fff & ~(smr >> 16))) {
++			matches++;
++			uc.sm.slot = i; uc.sm.smr = smr; uc.sm.s2cr = s2cr;
++			uc_note("usbcon: usb entry %u %08x %08x\n", i, smr, s2cr);
++		}
++	}
++	if (matches > 1) {
++		return "two SMMU entries for USB";
++	}
++	if (matches && ((uc.sm.s2cr >> 16) & 3) == 1) {
++		return "USB entry already assigned";
++	}
++	if (matches && ((uc.sm.smr >> 16) & 0x7fff)) {
++		return "SMMU entry shared with others";
++	}
++	if (!matches) {
++		if (!(scr0 & (1u << 10))) {
++			return "unknown stream policy";
++		}
++		if (spare == ~0u) {
++			return "no free SMMU entry";
++		}
++		uc.sm.slot = spare; uc.sm.smr = uc_rd(UC_SMMU, SM_SMR(spare)); uc.sm.s2cr = uc_rd(UC_SMMU, SM_S2CR(spare));
++	}
++	/* The last bank belongs to UFS (NativeUfs takes bank 70 of 71): start one below it. */
++	for (uint32_t b = banks - 2; b > 2 && b + 10 > banks; b--) {
++		if (!(used[b / 32] >> (b & 31) & 1) && !(uc_rd(UC_SMMU, SM_CB(b)) & 1)) {
++			uc.sm.bank = b;
++			uc.sm.mode = matches ? SM_TAKE : SM_NEW;
++			uc.sm.how = matches ? "entry will be moved" : "entry will be added";
++			break;
++		}
++	}
++	if (uc.sm.mode == SM_NOTHING) {
++		return "no free SMMU bank";
++	}
++	uint32_t bits = 64;
++	for (uint32_t s = 0; s <= 8; s += 4) {
++		uint32_t w = uc_width((id2 >> s) & 15);
++		bits = w < bits ? w : bits;
++	}
++	return bits >= 36 ? NULL : "SMMU addresses too short";
++}
++
++/* ---- step 2: bring the controller up ---- */
++static const char *
++uc_smmu_open(void)
++{
++	uint32_t b = uc.sm.bank, n = uc.sm.slot;
++	if (uc.sm.mode == SM_NOTHING) {
++		return NULL;
++	}
++	/* Somebody else may have used the entry or the bank since the look. */
++	if (uc_rd(UC_SMMU, SM_SMR(n)) != uc.sm.smr || uc_rd(UC_SMMU, SM_S2CR(n)) != uc.sm.s2cr || (uc_rd(UC_SMMU, SM_CB(b)) & 1)) {
++		return "SMMU changed meanwhile";
++	}
++	uc.sm.open = 1;
++	uc_wr(UC_SMMU, SM_CB(b), 0);                    /* translation off: addresses pass as they are */
++	uc_wr(UC_SMMU, SM_CBA2R(b), 1);                 /* 64-bit addresses */
++	uc_wr(UC_SMMU, SM_CBAR(b), 0x10000);
++	if (uc_rd(UC_SMMU, SM_CB(b)) != 0 || uc_rd(UC_SMMU, SM_CBA2R(b)) != 1 || uc_rd(UC_SMMU, SM_CBAR(b)) != 0x10000) {
++		return "SMMU bank not accepted";
++	}
++	uc.sm.done = 1;
++	uc_wr(UC_SMMU, SM_S2CR(n), b);
++	if (uc_rd(UC_SMMU, SM_S2CR(n)) != b) {
++		return "SMMU entry not accepted";
++	}
++	if (uc.sm.mode == SM_NEW) {
++		uc_wr(UC_SMMU, SM_SMR(n), 0x80000000u | UC_SID);
++		if (uc_rd(UC_SMMU, SM_SMR(n)) != (0x80000000u | UC_SID)) {
++			return "SMMU stream not accepted";
++		}
++	}
++	return NULL;
++}
++static bool
++uc_cmd(uint32_t phys, uint32_t command, uint32_t p0, uint32_t p1, uint32_t *result)
++{
++	uint32_t c = DEPCMD(phys), v = 0;
++	if (uc.rest_until && uc_now() >= uc.rest_until) {
++		return false;
++	}
++	uc_wr(UC_DWC, c - 12, 0);
++	uc_wr(UC_DWC, c - 8, p1);
++	uc_wr(UC_DWC, c - 4, p0);
++	uc_wr(UC_DWC, c, command | UC_CMDACT);
++	for (uint32_t t = 0; t < UC_CMD_US; t += 10) {
++		v = uc_rd(UC_DWC, c);
++		if (!(v & UC_CMDACT)) {
++			if (result) {
++				*result = v;
++			}
++			if ((command & 15) == C_END) {
++				uc_wait(200);           /* the stock driver gives an ended transfer 100 us */
++				return true;
++			}
++			if (!((v >> 12) & 15)) {
++				return true;
++			}
++			break;
++		}
++		if (uc.rest_until && uc_now() >= uc.rest_until) {
++			break;
++		}
++		uc_wait(10);
++	}
++	uc.errors++;
++	return false;
++}
++static bool
++uc_ep_config(uint32_t phys, uint32_t type, uint32_t mps, bool modify, uint32_t interval)
++{
++	uint32_t p0 = (type << 1) | (mps << 3) | (modify ? 2u << 30 : 0), p1 = (1u << 8) | (phys << 25);
++	if ((phys & 1) && type != E_CONTROL) {
++		p0 |= (phys >> 1) << 17;
++	}
++	if (type == E_CONTROL) {
++		p1 |= 1u << 10;
++	}
++	if (type == E_INTR) {
++		p1 |= interval << 16;
++	}
++	return uc_cmd(phys, C_EPCFG, p0, p1, NULL);
++}
++static bool
++uc_start(uint32_t phys, uint32_t off, uint32_t len, uint32_t kind, bool zero_after)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(void *)(uc.dma + TRB_OFF(phys));
++	uint64_t buf = uc.dma_pa + off, zero = uc.dma_pa + ZERO_OFF, trb = uc.dma_pa + TRB_OFF(phys);
++	uint32_t v = 0;
++	t[0] = (uint32_t)buf; t[1] = (uint32_t)(buf >> 32); t[2] = len;
++	t[4] = (uint32_t)zero; t[5] = (uint32_t)(zero >> 32); t[6] = 0;
++	t[7] = zero_after ? TRB_HWO | TRB_LAST | (kind << 4) : 0;
++	t[3] = TRB_HWO | (kind << 4) | (zero_after ? 0 : TRB_LAST);
++	if (len) {
++		uc_sync(off, len);
++	}
++	uc_sync(TRB_OFF(phys), 32);
++	uc.ep[phys].busy = zero_after ? 2 : 1;
++	uc.ep[phys].since = uc_now();
++	if (!uc_cmd(phys, C_START, (uint32_t)(trb >> 32), (uint32_t)trb, &v)) {
++		uc_cmd(phys, C_END | UC_FORCERM, 0, 0, NULL);
++		uc.ep[phys].busy = 0;
++		return false;
++	}
++	uc.ep[phys].res = (v >> 16) & 0x7f;
++	return true;
++}
++static void
++uc_end(uint32_t phys)
++{
++	if (uc.ep[phys].busy) {
++		uc_cmd(phys, C_END | UC_FORCERM | ((uint32_t)uc.ep[phys].res << 16), 0, 0, NULL);
++		uc.ep[phys].busy = 0;
++		if (phys == P_IN) {
++			uc.src.sent = uc.src.from;      /* that frame did not arrive: it is sent again */
++		}
++	}
++}
++static bool
++uc_done(uint32_t phys)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(void *)(uc.dma + TRB_OFF(phys));
++	uc_sync(TRB_OFF(phys), 32);
++	if (!uc.ep[phys].busy || ((uc.ep[phys].busy == 2 ? t[7] : t[3]) & TRB_HWO)) {
++		uc.stale++;
++		return false;
++	}
++	uc.ep[phys].busy = 0;
++	return true;
++}
++static void
++uc_arm_setup(void)
++{
++	uc.phase = PH_SETUP;
++	uc.ep0_since = uc_now();
++	(void)uc_start(0, SETUP_OFF, 8, TRB_SETUP, false);
++}
++static void
++uc_halt(void)
++{
++	uc_bits(UC_DWC, DCTL, UC_RUN_STOP, 0);
++}
++static const char *
++uc_bring_up(void)
++{
++	const char *bad;
++	bool newer = (uc.snpsid >> 16) != 0x5533;
++	uint32_t v, ram, burst;
++
++	/* Halt what the boot loader left. Until this is seen, nothing else is changed. */
++	if (uc_rd(UC_DWC, DCTL) & UC_RUN_STOP) {
++		uc_halt();
++	}
++	if (!uc_until(UC_DWC, DSTS, UC_HALTED, UC_HALTED, UC_HALT_US, 1000)) {
++		return "controller does not stop";
++	}
++	uc_wr(UC_DWC, DEVTEN, 0);
++	uc_wr(UC_DWC, GEVNTSIZ, UC_EVMASK);
++	/* The USB 3 PHY gives no clock here. Without this switch the controller has no PIPE clock: its reset never ends and endpoint commands
++	 * are never carried out, which is what the 29 earlier rounds saw. Order and bits: dwc3-msm.ko of this tablet, 0x7844. */
++	uc.qs_general = uc_rd(UC_QS, QS_GENERAL);
++	uc.qs_hs = uc_rd(UC_QS, QS_HS_PHY);
++	uc.qs_saved = 1;
++	uc_bits(UC_QS, QS_GENERAL, 0, UC_PIPE_OFF);
++	uc_wait(100);
++	uc_bits(UC_QS, QS_GENERAL, 0, UC_PIPE_UTMI);
++	uc_wait(100);
++	uc_bits(UC_QS, QS_GENERAL, UC_PIPE_OFF, 0);
++	if ((uc_rd(UC_QS, QS_GENERAL) & (UC_PIPE_OFF | UC_PIPE_UTMI)) != UC_PIPE_UTMI) {
++		return "clock switch not accepted";
++	}
++	uc_bits(UC_DWC, GCTL, 3u << 12, 2u << 12);
++	uc_bits(UC_DWC, GUSB2PHYCFG, UC_PHY_IDLE, 0);
++	uc_bits(UC_DWC, GUSB3PIPECTL, UC_PIPE_IDLE, 0);
++	uc_wait(1000);
++	uc_wr(UC_DWC, DCTL, (uc_rd(UC_DWC, DCTL) & ~(UC_RUN_STOP | (15u << 5) | (15u << 20))) | UC_CSFTRST);
++	if (!uc_until(UC_DWC, DCTL, UC_CSFTRST, 0, UC_RESET_US, 1000)) {
++		return "controller reset does not end";
++	}
++	uc_wait(newer ? 50000 : 1000);
++	if ((bad = uc_smmu_open())) {
++		return bad;
++	}
++	uc_bits(UC_DWC, GUSB2PHYCFG, UC_PHY_IDLE, 0);
++	uc_bits(UC_DWC, GUSB3PIPECTL, UC_PIPE_IDLE, 0);
++	uc_bits(UC_DWC, GCTL, (3u << 12) | (3u << 4) | 3u, 2u << 12);
++
++	uc_wr(UC_DWC, GEVNTADRLO, (uint32_t)(uc.dma_pa + EV_OFF));
++	uc_wr(UC_DWC, GEVNTADRHI, (uint32_t)((uc.dma_pa + EV_OFF) >> 32));
++	uc_wr(UC_DWC, GEVNTSIZ, UC_EVMASK | EV_BYTES);
++	if (uc_rd(UC_DWC, GEVNTADRLO) != (uint32_t)(uc.dma_pa + EV_OFF) || uc_rd(UC_DWC, GEVNTADRHI) != (uint32_t)((uc.dma_pa + EV_OFF) >> 32)) {
++		return "event address not accepted";
++	}
++	uc.ring = 1;
++	if ((v = uc_rd(UC_DWC, GEVNTCOUNT) & 0xfffc)) {
++		uc_wr(UC_DWC, GEVNTCOUNT, v);
++	}
++	ram = (uc_rd(UC_DWC, GHWPARAMS7) >> 16) * ((uc_rd(UC_DWC, GHWPARAMS0) >> 8) & 255) / 8;
++	burst = ram > 40 ? (ram - 40) / 1024 : 1;
++	burst = burst < 1 ? 1 : burst > 16 ? 16 : burst;
++	uc_bits(UC_DWC, DCFG, 7u | (0x7fu << 3) | (0x1fu << 17) | (1u << 22), burst << 17);     /* high speed; the stock tree turns LPM off */
++	uc.mps = 64;
++	uc.high_speed = 1;
++	if (!uc_cmd(0, C_STARTCFG, 0, 0, NULL)) {
++		return "endpoint setup not carried out";
++	}
++	for (uint32_t p = 0; p < UC_NPHYS; p++) {
++		if (!uc_cmd(p, C_XFERRES, 1, 0, NULL)) {
++			return "endpoint resources refused";
++		}
++	}
++	if (!uc_ep_config(0, E_CONTROL, 64, false, 0) || !uc_ep_config(1, E_CONTROL, 64, false, 0)) {
++		return "endpoint 0 refused";
++	}
++	uc_wr(UC_DWC, DALEPENA, 3);
++	uc_wr(UC_DWC, DEVTEN, 7);                       /* disconnect, reset, connected */
++	uc_bits(UC_QS, QS_HS_PHY, 0, UC_SESSION);       /* a reset clears it; without it the computer sees nothing */
++	if ((uc_rd(UC_QS, QS_HS_PHY) & UC_SESSION) != UC_SESSION) {
++		return "session bits not accepted";
++	}
++	uc_arm_setup();
++	if (!uc.ep[0].busy) {
++		return "first transfer refused";
++	}
++	uc_bits(UC_DWC, GUSB3PIPECTL, 0, UC_PIPE_IDLE);
++	uc_bits(UC_DWC, DCTL, (15u << 1) | (15u << 5) | (15u << 9) | (1u << 19), UC_RUN_STOP);
++	return uc_until(UC_DWC, DSTS, UC_HALTED, 0, UC_HALT_US, 1000) ? NULL : "controller does not start";
++}
++/* Before the controller is stopped nothing of ours may be under way. The request on endpoint 0 is brought to its end, its last stage too; every other transfer is cancelled. Only when the computer does
++ * not go on with its request in time is that request refused. While the controller stops, its events are taken away: it may not report "halted" before that.
++ * RUN 37 (2026-12-26): the second RTS counted as "all received" while its own request still waited for the last stage; the controller was told to stop at once, for 100 ms nobody looked at an event,
++ * and it never halted. That this was the reason is not proven on the tablet. */
++#define UC_REST_US    200000u
++static void uc_stall(void);
++static uint32_t uc_events(bool take_only);
++static void
++uc_rest(void)
++{
++	uint64_t begun = uc_now();
++	bool open;
++	for (;;) {
++		uc.rest_until = begun + (uc.panicked ? 10000 : UC_REST_US);
++		(void)uc_events(false);
++		uc.rest_until = 0;              /* the final stall and cancellations have their own finite command limits */
++		open = uc.phase != PH_SETUP && uc.phase != PH_IDLE;
++		if (!open) {
++			for (uint32_t p = 2; p < UC_NPHYS; p++) {
++				uc_end(p);
++			}
++			if (!(uc_rd(UC_DWC, GEVNTCOUNT) & 0xfffc)) {
++				return;
++			}
++		}
++		if (uc_now() - begun > (uc.panicked ? 10000 : UC_REST_US)) {
++			break;
++		}
++		uc_wait(uc.spin ? 50 : 1000);
++	}
++	if (open) {
++		uc_stall();
++	}
++	for (uint32_t p = 2; p < UC_NPHYS; p++) {
++		uc_end(p);
++	}
++}
++/* Stop, and give back what was changed. The memory is never freed, so a controller that will not stop cannot write into someone else's. */
++static bool
++uc_close(bool give_back)
++{
++	uint64_t begun;
++	bool halted;
++	/* The live thread can sleep. The stop and panic callers already set spin. */
++	const uint32_t limit = uc.panicked ? 20000u : UC_CLOSE_US;
++	uc.stop_error = NULL;
++	if (uc.ring) {
++		uc_rest();
++	}
++	begun = uc_now();
++	uc_halt();
++	for (;;) {
++		if (uc.ring) {
++			(void)uc_events(true);
++		}
++		halted = (uc_rd(UC_DWC, DSTS) & UC_HALTED) != 0;
++		/* A late wakeup must not turn an expired halt into a successful close. */
++		uint64_t elapsed = uc_now() - begun;
++		if (elapsed > limit) {
++			halted = false;
++			break;
++		}
++		if (halted || elapsed == limit) {
++			break;
++		}
++		uint32_t step = uc.spin ? 100 : 1000;
++		uc_wait(limit - elapsed < step ? (uint32_t)(limit - elapsed) : step);
++	}
++	uc_wr(UC_DWC, DEVTEN, 0);
++	if (!halted) {
++		uc.stop_error = "it does not halt, nothing given back";
++	}
++	if (!halted || !give_back) {
++		return false;
++	}
++	uc.ring = 0;
++	uc_wr(UC_DWC, DALEPENA, 0);
++	uc_wr(UC_DWC, GEVNTSIZ, UC_EVMASK);
++	if (uc.sm.done) {
++		if (uc.sm.mode == SM_NEW) {
++			uc_wr(UC_SMMU, SM_SMR(uc.sm.slot), uc.sm.smr);
++		}
++		uc_wr(UC_SMMU, SM_S2CR(uc.sm.slot), uc.sm.s2cr);
++		uc.sm.restored = 1;
++		uc.sm.done = 0;
++	}
++	uc.sm.open = 0;
++	if (uc.qs_saved) {
++		uc_wr(UC_QS, QS_HS_PHY, uc.qs_hs);
++		uc_bits(UC_QS, QS_GENERAL, 0, UC_PIPE_OFF);
++		uc_wait(100);
++		uc_wr(UC_QS, QS_GENERAL, uc.qs_general | UC_PIPE_OFF);
++		uc_wait(100);
++		uc_wr(UC_QS, QS_GENERAL, uc.qs_general);
++	}
++	return true;
++}
++
++/* Report from the caller after close. The panic path must not call printf. */
++static void
++uc_close_report(bool back)
++{
++	if (back && uc.sm.restored) {
++		uc_note("usbcon: smmu entry back %08x %08x\n", uc_rd(UC_SMMU, SM_SMR(uc.sm.slot)), uc_rd(UC_SMMU, SM_S2CR(uc.sm.slot)));
++	}
++	if (uc.stop_error) {
++		uc_note("usbcon: stopped, %s\n", uc.stop_error);
++	}
++}
++
++/* ---- the kernel messages as numbered frames ----
++ * "@MU1 K oooooooooooooooo llll cccccccc\n" and llll bytes. K: H start, L messages, P panic text, E end. o: position of the first byte,
++ * so the receiver sees a gap. c: CRC-32 over the header up to llll and the bytes. */
++static uint32_t
++uc_crc(uint32_t c, const uint8_t *p, uint32_t n)
++{
++	static const uint32_t t[16] = {0, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c, 0xedb88320, 0xf00f9344,
++	    0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c};
++	while (n--) {
++		c ^= *p++;
++		c = c >> 4 ^ t[c & 15];
++		c = c >> 4 ^ t[c & 15];
++	}
++	return c;
++}
++static void
++uc_hex(uint8_t *to, uint64_t v, uint32_t n)
++{
++	while (n--) {
++		to[n] = (uint8_t)"0123456789ABCDEF"[v & 15];
++		v >>= 4;
++	}
++}
++/* The n bytes are already behind the header. A frame never ends on a packet boundary, so no empty packet is needed after it. */
++static uint32_t
++uc_fit(uint32_t n)
++{
++	return n > 1 && (UC_HEAD + n) % 64 == 0 ? n - 1 : n;
++}
++static bool
++uc_send(char kind, uint64_t at, uint32_t n)
++{
++	uint8_t *f = uc.dma + IN_OFF;
++	memcpy(f, "@MU1 ", 5);
++	f[5] = (uint8_t)kind; f[6] = ' ';
++	uc_hex(f + 7, at, 16);
++	f[23] = ' ';
++	uc_hex(f + 24, n, 4);
++	uint32_t c = uc_crc(uc_crc(~0u, f, 28), f + UC_HEAD, n);
++	f[28] = ' ';
++	uc_hex(f + 29, ~c, 8);
++	f[37] = '\n';
++	uc.src.from = uc.src.sent;
++	if (!uc_start(P_IN, IN_OFF, UC_HEAD + n, TRB_NORMAL, false)) {
++		return false;
++	}
++	uc.frames++;
++	uc.next = 0;
++	return true;
++}
++/* Follow the kernel's message ring without its lock. A byte is used one round after its position was seen, so it is complete by then. */
++#define UC_MARGIN 256
++static uint64_t
++uc_oldest(void)
++{
++	uint32_t keep = (uint32_t)(uc.src.size - UC_MARGIN);
++	return uc.src.total > uc.src.floor + keep ? uc.src.total - keep : uc.src.floor;
++}
++static void
++uc_rewind(void)
++{
++	if (uc.src.ready) {
++		uc.src.sent = uc_oldest();
++		uc.src.lost = uc.src.sent - uc.src.floor;
++	}
++}
++static bool
++uc_follow(bool last)
++{
++	struct msgbuf *b = msgbufp;
++	uint64_t oldest;
++	if (!b || b->msg_magic != 0x063061) {
++		return false;
++	}
++	int size = b->msg_size, x = *(volatile int *)&b->msg_bufx;
++	char *buf = b->msg_bufc;
++	if (!buf || size < 4096 || size > 0x100000 || x < 0 || x >= size) {
++		return false;
++	}
++	if (!uc.src.ready || size != uc.src.size || buf != uc.src.buf) {
++		uint64_t base = uc.src.ready ? (uc.src.total / (uint32_t)size + 1) * (uint32_t)size : 0;
++		uc.src.size = size; uc.src.buf = buf; uc.src.ready = 1;
++		uc.src.total = uc.src.stable = base + (uint32_t)x + (buf[x] ? (uint32_t)size : 0);
++		uc.src.floor = uc.src.sent = base;
++	} else {
++		uc.src.stable = uc.src.total;
++		uc.src.total += ((uint32_t)x + (uint32_t)size - (uint32_t)(uc.src.total % (uint32_t)size)) % (uint32_t)size;
++	}
++	if (last) {
++		uc.src.stable = uc.src.total;
++	}
++	oldest = uc_oldest();
++	if (uc.src.sent < oldest) {
++		uc.src.lost += oldest - uc.src.sent;
++		uc.src.sent = oldest;
++	}
++	return true;
++}
++static bool
++uc_ready(void)
++{
++	return uc.level >= 3 && uc.configured && (uc.line_state & 1) && !uc.ep[P_IN].busy && uc_now() >= uc.next;
++}
++static bool
++uc_pump(void)
++{
++	uint8_t *to = uc.dma + IN_OFF + UC_HEAD;
++	uint32_t n;
++	if (!uc.src.ready || !uc_ready()) {
++		return false;
++	}
++	if (uc.hello) {
++		n = (uint32_t)snprintf((char *)to, 160, "ID %016llX RUN %u START %016llX LEVEL %u SIZE %u LOST %llu CONFIRM %u\n", (unsigned long long)uc.id, uc.run,
++		    (unsigned long long)uc.start, uc.level, (uint32_t)uc.src.size, (unsigned long long)uc.src.lost, 2u);
++		if (uc_fit(n) != n) {
++			to[n++] = '\n';
++		}
++		if (uc_send('H', uc.src.sent, n)) {
++			uc.hello = 0;
++			return true;
++		}
++		return false;
++	}
++	if (uc.src.stable <= uc.src.sent) {
++		return false;
++	}
++	n = uc.src.stable - uc.src.sent > UC_PAYLOAD ? UC_PAYLOAD : (uint32_t)(uc.src.stable - uc.src.sent);
++	n = uc_fit(n);
++	for (uint32_t i = 0; i < n; i++) {
++		to[i] = (uint8_t)uc.src.buf[(uc.src.sent + i) % (uint32_t)uc.src.size];
++	}
++	if (!uc_send('L', uc.src.sent, n)) {
++		return false;
++	}
++	uc.src.sent += n;
++	return true;
++}
++
++/* ---- what the computer asks on endpoint 0 ---- */
++static const uint8_t uc_device[18] = {18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 0, 1};
++static const uint8_t uc_config[75] = {
++	9, 2, 75, 0, 2, 1, 0, 0xc0, 50,
++	8, 0x0b, 0, 2, 0x02, 0x02, 0x01, 0,
++	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,
++	5, 0x24, 0x00, 0x10, 0x01,
++	5, 0x24, 0x01, 0x00, 1,
++	4, 0x24, 0x02, 0x02,
++	5, 0x24, 0x06, 0, 1,
++	7, 5, 0x81, 0x03, 16, 0, 9,
++	9, 4, 1, 0, 2, 0x0a, 0, 0, 0,
++	7, 5, 0x02, 0x02, 0, 2, 0,
++	7, 5, 0x82, 0x02, 0, 2, 0,
++};
++static uint32_t
++uc_config_of(uint8_t *out, uint8_t type, bool fast)
++{
++	memcpy(out, uc_config, sizeof(uc_config));
++	out[1] = type;
++	out[51] = fast ? 9 : 32;
++	out[65] = out[72] = fast ? 0x00 : 0x40;
++	out[66] = out[73] = fast ? 0x02 : 0x00;
++	return sizeof(uc_config);
++}
++static uint32_t
++uc_string(uint8_t *out, uint32_t index)
++{
++	static const char *const text[2] = {"MUYU port", "MUYU kernel log (output only)"};
++	uint32_t n = 0;
++	if (index == 0) {
++		out[0] = 4; out[1] = 3; out[2] = 0x09; out[3] = 0x04;
++		return 4;
++	}
++	if (index > 2) {
++		return 0;
++	}
++	for (const char *s = text[index - 1]; s[n]; n++) {
++		out[2 + 2 * n] = (uint8_t)s[n];
++		out[3 + 2 * n] = 0;
++	}
++	out[0] = (uint8_t)(2 + 2 * n);
++	out[1] = 3;
++	return 2 + 2 * n;
++}
++static void
++uc_unconfigure(void)
++{
++	for (uint32_t p = 2; p < UC_NPHYS; p++) {
++		uc_end(p);
++	}
++	uc_wr(UC_DWC, DALEPENA, 3);
++	uc.configured = 0;
++	uc.line_state = 0;
++}
++static bool
++uc_configure(void)
++{
++	uint32_t mps = uc.high_speed ? 512 : 64;
++	if (!uc_ep_config(P_NOTIFY, E_INTR, 16, false, uc.high_speed ? 8 : 0) || !uc_ep_config(P_OUT, E_BULK, mps, false, 0) ||
++	    !uc_ep_config(P_IN, E_BULK, mps, false, 0)) {
++		return false;
++	}
++	uc_wr(UC_DWC, DALEPENA, 3u | (1u << P_NOTIFY) | (1u << P_OUT) | (1u << P_IN));
++	return true;
++}
++static uint32_t
++uc_answer(const uint8_t *s, uint32_t *len)
++{
++	uint8_t type = s[0], req = s[1], *d = uc.dma + EP0_OFF;
++	uint16_t value = (uint16_t)(s[2] | (s[3] << 8)), index = (uint16_t)(s[4] | (s[5] << 8)), length = (uint16_t)(s[6] | (s[7] << 8));
++	bool in = (type & 0x80) != 0;
++	*len = 0;
++	if ((type & 0x60) == 0) {
++		switch (req) {
++		case 0x00:                              /* get status */
++			if (!in || length < 2) {
++				return R_STALL;
++			}
++			d[0] = (type & 0x1f) == 0; d[1] = 0;
++			*len = 2;
++			return R_IN;
++		case 0x01:                              /* clear, set feature */
++		case 0x03:
++			if (in || length) {
++				return R_STALL;
++			}
++			if ((type & 0x1f) == 2 && value == 0) {
++				uint32_t phys = ((index & 15u) << 1) | ((index >> 7) & 1u);
++				if (phys < 2) {
++					return R_NONE;
++				}
++				if (phys < P_NOTIFY || phys >= UC_NPHYS || !uc.configured) {
++					return R_STALL;
++				}
++				if (req == 1) {
++					uc_end(phys);
++				}
++				uc_cmd(phys, req == 1 ? C_CLRSTALL : C_SETSTALL, 0, 0, NULL);
++				return R_NONE;
++			}
++			return (type & 0x1f) == 0 && value == 1 ? R_NONE : R_STALL;
++		case 0x05:                              /* set address */
++			if (in || length || value > 127) {
++				return R_STALL;
++			}
++			uc_bits(UC_DWC, DCFG, 0x7fu << 3, (uint32_t)value << 3);
++			uc.pend_addr = 1;
++			uc.new_addr = (uint8_t)value;
++			return R_NONE;
++		case 0x06:                              /* get descriptor */
++			if (!in) {
++				return R_STALL;
++			}
++			switch (value >> 8) {
++			case 1:
++				memcpy(d, uc_device, sizeof(uc_device));
++				*len = sizeof(uc_device);
++				break;
++			case 2:
++				*len = uc_config_of(d, 2, uc.high_speed);
++				break;
++			case 3:
++				*len = uc_string(d, value & 255);
++				break;
++			case 6:
++				memcpy(d, uc_device, 10);
++				d[0] = 10; d[1] = 6; d[8] = 1; d[9] = 0;
++				*len = 10;
++				break;
++			case 7:
++				*len = uc_config_of(d, 7, !uc.high_speed);
++				break;
++			default:
++				break;
++			}
++			return *len ? R_IN : R_STALL;
++		case 0x08:                              /* get configuration */
++			if (!in || length < 1) {
++				return R_STALL;
++			}
++			d[0] = uc.configured;
++			*len = 1;
++			return R_IN;
++		case 0x09:                              /* set configuration */
++			if (in || length || value > 1 || uc.address == 0) {
++				return R_STALL;
++			}
++			uc_unconfigure();
++			if (value == 1 && !uc_configure()) {
++				return R_STALL;
++			}
++			uc.pend_cfg = 1;
++			uc.new_cfg = (uint8_t)value;
++			return R_NONE;
++		case 0x0a:                              /* get interface */
++			if (!in || length < 1 || index > 1 || !uc.configured) {
++				return R_STALL;
++			}
++			d[0] = 0;
++			*len = 1;
++			return R_IN;
++		case 0x0b:                              /* set interface */
++			return in || length || !uc.configured || index > 1 || value ? R_STALL : R_NONE;
++		default:
++			return R_STALL;
++		}
++	}
++	if ((type & 0x7f) == 0x21 && index == 0) {
++		switch (req) {
++		case 0x20:                              /* set line coding: taken because the serial driver insists, and never looked at */
++			if (in || length != 7) {
++				return R_STALL;
++			}
++			*len = length;
++			return R_OUT;
++		case 0x21:                              /* get line coding: always 115200 8N1 */
++			if (!in || !length) {
++				return R_STALL;
++			}
++			memcpy(d, "\x00\xc2\x01\x00\x00\x00\x08", 7);
++			*len = 7;
++			return R_IN;
++		case 0x22:                              /* control line state: bit 0 says that a program has the port open */
++			if (in || length) {
++				return R_STALL;
++			}
++			uc_end(P_IN);
++			if ((value & 1) && !(uc.line_state & 1)) {
++				uc_rewind();
++				uc.hello = 1;
++				uc.marked = uc.confirm = 0;
++				uc.passes++;
++			} else if ((value & 1) && (value & 2) && !(uc.line_state & 2) && uc.marked && uc.confirm < 2) {
++				uc.confirm++;                   /* RTS goes on while DTR stays on, after the end mark: a terminal program does this at most once, when it opens the port */
++			}
++			uc.line_state = value;
++			return R_NONE;
++		case 0x23:
++			return in || length ? R_STALL : R_NONE;
++		default:
++			return R_STALL;
++		}
++	}
++	return R_STALL;
++}
++static void
++uc_stall(void)
++{
++	uc.stalls++;
++	uc_end(0);
++	uc_end(1);
++	uc_cmd(0, C_SETSTALL, 0, 0, NULL);
++	uc.pend_addr = uc.pend_cfg = 0;
++	uc_arm_setup();
++}
++static void
++uc_setup(void)
++{
++	uint8_t s[8];
++	uint32_t n = 0, kind, length;
++	uc_sync(SETUP_OFF, 8);
++	for (uint32_t i = 0; i < 8; i++) {
++		s[i] = ((volatile uint8_t *)uc.dma)[SETUP_OFF + i];
++	}
++	uc.setups++;
++	length = (uint32_t)(s[6] | (s[7] << 8));
++	uc.pend_addr = uc.pend_cfg = 0;
++	kind = uc_answer(s, &n);
++	if (kind == R_STALL) {
++		uc_stall();
++		return;
++	}
++	uc.three_stage = kind != R_NONE;
++	uc.data_phys = kind == R_IN;
++	uc.status_phys = kind != R_IN;
++	if (kind == R_NONE) {
++		uc.phase = PH_WAIT_STATUS;
++		return;
++	}
++	uc.phase = PH_DATA;
++	if (kind == R_IN) {
++		n = n > length ? length : n;
++		if (!uc_start(1, EP0_OFF, n, TRB_DATA, n < length && n && n % uc.mps == 0)) {
++			uc_stall();
++		}
++	} else if (!uc_start(0, EP0_OFF, (n + uc.mps - 1) / uc.mps * uc.mps, TRB_DATA, false)) {
++		uc_stall();
++	}
++}
++static void
++uc_ep0(uint32_t phys, uint32_t type, uint32_t status)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(void *)(uc.dma + TRB_OFF(phys));
++	if (type == 1) {
++		if (!uc_done(phys)) {
++			return;
++		}
++		uc.ep0_since = uc_now();
++		if (uc.phase == PH_SETUP && phys == 0) {
++			uc_setup();
++		} else if (uc.phase == PH_DATA && (t[2] >> 28) == 2) {
++			uc_arm_setup();                 /* a new request came before this one was over */
++		} else if (uc.phase == PH_DATA && phys == uc.data_phys) {
++			uc.phase = PH_WAIT_STATUS;
++		} else if (uc.phase == PH_STATUS && phys == uc.status_phys) {
++			if (uc.pend_addr) {
++				uc.address = uc.new_addr;
++			}
++			if (uc.pend_cfg) {
++				uc.configured = uc.new_cfg;
++				uc.ever |= uc.new_cfg;
++			}
++			uc.pend_addr = uc.pend_cfg = 0;
++			uc_arm_setup();
++		} else {
++			uc.stale++;
++		}
++		return;
++	}
++	if (type != 3) {
++		return;
++	}
++	if ((status & 3) == 1 && uc.phase == PH_DATA && phys != uc.data_phys) {
++		uc_stall();
++	} else if ((status & 3) == 2 && (uc.phase == PH_WAIT_STATUS || uc.phase == PH_DATA)) {
++		uc.ep0_since = uc_now();
++		if (phys != uc.status_phys) {
++			uc_stall();
++			return;
++		}
++		if (uc.phase == PH_DATA) {
++			uc_end(uc.data_phys);
++		}
++		uc.phase = PH_STATUS;
++		if (!uc_start(phys, ZERO_OFF, 0, uc.three_stage ? TRB_STATUS3 : TRB_STATUS2, false)) {
++			uc_stall();
++		}
++	}
++}
++static void
++uc_bus_reset(bool again)
++{
++	uc_unconfigure();
++	uc_end(0);
++	uc_end(1);
++	uc_bits(UC_DWC, DCFG, 0x7fu << 3, 0);
++	uc.address = uc.pend_addr = uc.pend_cfg = 0;
++	uc.phase = PH_IDLE;
++	if (again) {
++		uc_arm_setup();
++	}
++}
++static void
++uc_event(uint32_t e)
++{
++	uc.events++;
++	if (e & 1) {
++		if ((e >> 1) & 0x7f) {
++			return;
++		}
++		switch ((e >> 8) & 15) {
++		case 0:
++			uc_bus_reset(false);
++			break;
++		case 1:
++			uc.resets++;
++			uc_bus_reset(true);
++			break;
++		case 2:
++			uc.connects++;
++			uc.high_speed = (uc_rd(UC_DWC, DSTS) & 7) == 0;
++			uc_ep_config(0, E_CONTROL, 64, true, 0);
++			uc_ep_config(1, E_CONTROL, 64, true, 0);
++			if (!uc.ep[0].busy && !uc.ep[1].busy) {
++				uc_arm_setup();
++			}
++			break;
++		default:
++			break;
++		}
++		return;
++	}
++	uint32_t phys = (e >> 1) & 31, type = (e >> 6) & 15;
++	if (phys < 2) {
++		uc_ep0(phys, type, (e >> 12) & 15);
++	} else if (phys < UC_NPHYS && type == 1) {
++		(void)uc_done(phys);
++	}
++}
++/* At most one ring of events. take_only: while the controller stops, nothing is answered and nothing is started any more. */
++static uint32_t
++uc_events(bool take_only)
++{
++	uint32_t count = uc_rd(UC_DWC, GEVNTCOUNT) & 0xfffc;
++	count = count > EV_BYTES ? EV_BYTES : count;
++	if (count) {
++		uc_sync(EV_OFF, EV_BYTES);
++		for (uint32_t done = 0; done < count; done += 4) {
++			if (uc.rest_until && uc_now() >= uc.rest_until) {
++				return done;            /* leave the tail for take_only, never redispatch it */
++			}
++			uint32_t e = *(volatile uint32_t *)(void *)(uc.dma + EV_OFF + uc.ev_pos);
++			if (!take_only) {
++				uc_event(e);
++			}
++			/* one at a time: a panic in the middle of this loop goes on at the right event */
++			uc.ev_pos = (uc.ev_pos + 4) % EV_BYTES;
++			uc_wr(UC_DWC, GEVNTCOUNT, 4);
++		}
++	}
++	return count;
++}
++/* One round: the events, one message frame. */
++static bool
++uc_round(void)
++{
++	bool busy = uc_events(false) != 0;
++	uint64_t now = uc_now();
++	if ((uc.phase == PH_DATA || uc.phase == PH_WAIT_STATUS || uc.phase == PH_STATUS) && now - uc.ep0_since > 1000000) {
++		uc_end(0);
++		uc_end(1);
++		uc_arm_setup();
++	} else if (uc.phase == PH_SETUP && !uc.ep[0].busy && now - uc.ep0_since > 100000) {
++		uc_arm_setup();
++	}
++	return uc_pump() || busy;
++}
++
++/* ---- the thread ---- */
++static const char *
++uc_memory(void)
++{
++	vm_offset_t va = 0;
++	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++	uc.line = 4u << ((ctr >> 16) & 15);
++	if (kmem_alloc_contig(kernel_map, &va, UC_DMA_BYTES, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return "no memory";
++	}
++	uc.dma = (uint8_t *)va;
++	uc.dma_pa = kvtophys(va);
++	/* The SMMU and the bus carry 36 address bits. */
++	if (!uc.dma_pa || kvtophys(va + UC_DMA_BYTES - 1) != uc.dma_pa + UC_DMA_BYTES - 1 || uc.dma_pa + UC_DMA_BYTES > 1ull << 36) {
++		return "memory not usable";
++	}
++	uc_sync(0, UC_DMA_BYTES);
++	return NULL;
++}
++static void
++uc_say(const char *what)
++{
++	uc_note("usbcon: %s; level %u smmu %s events %u resets %u connects %u setups %u stalls %u errors %u refused %u frames %u lost %llu dsts %08x\n", what, uc.level,
++	    uc.sm.how ? uc.sm.how : "-", uc.events, uc.resets, uc.connects, uc.setups, uc.stalls, uc.errors, uc.refused, uc.frames,
++	    (unsigned long long)uc.src.lost, uc.win[UC_DWC] ? uc_rd(UC_DWC, DSTS) : 0);
++}
++static bool
++uc_sent(uint64_t end)
++{
++	while (uc.ep[P_IN].busy && uc_now() < end && uc.configured && (uc.line_state & 1)) {
++		(void)uc_round();
++		uc_wait(50);
++	}
++	return !uc.ep[P_IN].busy && uc.configured && (uc.line_state & 1);
++}
++static bool
++uc_flush(uint64_t end)
++{
++	while (uc_now() < end && uc.configured && (uc.line_state & 1) && uc.errors <= UC_ERRORS) {
++		if (!uc.ep[P_IN].busy && !uc.hello && uc.src.sent >= uc.src.stable) {
++			return true;
++		}
++		if (!uc_round()) {
++			uc_wait(50);
++		}
++	}
++	return false;
++}
++
++/* Only the owner may touch the endpoint, including from a panic on another CPU.
++ * A preempted owner is never forcibly unlocked. The worker can finish a deferred
++ * request if the panic interrupted an operation on another CPU. */
++static uint32_t j_started, j_ready, j_owner, j_request, j_publish;
++static char j_text[1024];
++static uint32_t j_len;
++static bool j_claim(void)
++{
++    uint32_t zero=0;
++    return __atomic_compare_exchange_n(&j_owner,&zero,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED);
++}
++static void j_drop(void){__atomic_store_n(&j_owner,0,__ATOMIC_RELEASE);}
++static bool j_open(void){return uc.configured && (uc.line_state&1) && uc.errors<=UC_ERRORS;}
++static bool j_finish(uint32_t kind)
++{
++    const uint64_t end=uc_now()+(kind==2?UC_PANIC_US:1000000u);
++    bool complete=false;
++    uc.spin=1;
++    uc.panicked=1; /* bounded close, no kernel printing, no sleep */
++    if(j_open() && uc_follow(true)){
++        /* The last in-flight L is still owned by the controller. Drain it before
++         * reusing its buffer. Every retry starts at the receiver's DTR edge. */
++        while(uc_now()<end && j_open()){
++            if(!uc_flush(end) || !uc_ready() || uc_now()>=end)break;
++            uint32_t pass=uc.passes;
++            uint8_t *payload=uc.dma+IN_OFF+UC_HEAD;
++            uint32_t at=0;
++            while(at<j_len && uc_now()<end && j_open() && pass==uc.passes){
++                uint32_t n=uc_fit(j_len-at);
++                memcpy(payload,j_text+at,n);
++                if(!uc_send('P',at,n) || !uc_sent(end))break;
++                at+=n;
++            }
++            if(pass!=uc.passes)continue;
++            if(at!=j_len || !j_open() || uc_now()>=end)break;
++            memcpy(payload,"END ",4);
++            uc_hex(payload+4,uc.src.sent,16);
++            payload[20]=' ';
++            uc_hex(payload+21,j_len,4);
++            payload[25]=payload[26]='\n';
++            uc.marked=1;
++            if(!uc_send('E',uc.src.sent,27) || !uc_sent(end))break;
++            while(uc_now()<end && j_open() && uc.confirm<2 && pass==uc.passes){
++                (void)uc_round();
++                uc_wait(50);
++            }
++            if(pass!=uc.passes)continue;
++            complete=uc.confirm>=2;
++            break;
++        }
++    }
++    __atomic_store_n(&j_ready,0,__ATOMIC_RELEASE);
++    bool halted=uc_close(true);
++    uc.whole=complete && halted;
++    uc.state=UC_DONE;
++    return uc.whole;
++}
++static void j_publish_end(uint32_t kind,const char *text)
++{
++    if(!__atomic_load_n(&j_ready,__ATOMIC_ACQUIRE))return;
++    if(__atomic_exchange_n(&j_publish,1,__ATOMIC_ACQ_REL))return;
++    const char *prefix=kind==2?"PANIC ":"STOP ";
++    uint32_t n=0;
++    while(*prefix)j_text[n++]=*prefix++;
++    if(text)while(n<sizeof(j_text)-1 && *text)j_text[n++]=*text++;
++    j_text[n++]='\n';
++    j_len=n;
++    __atomic_store_n(&j_request,kind,__ATOMIC_RELEASE);
++}
++static void j_terminal(uint32_t kind,const char *text)
++{
++    j_publish_end(kind,text);
++    if(!__atomic_load_n(&j_ready,__ATOMIC_ACQUIRE))return;
++    const uint64_t until=uc_now()+2000;
++    do {
++        if(j_claim()){
++            uint32_t request=__atomic_load_n(&j_request,__ATOMIC_ACQUIRE);
++            if(request && __atomic_load_n(&j_ready,__ATOMIC_ACQUIRE))(void)j_finish(request);
++            j_drop();
++            return;
++        }
++    }while(uc_now()<until);
++}
++int d02_usb_panic_ready(void);
++int d02_usb_panic_ready(void)
++{
++    return __atomic_load_n(&j_ready,__ATOMIC_ACQUIRE) && !__atomic_load_n(&j_publish,__ATOMIC_ACQUIRE);
++}
++void d02_usb_panic(const char *message){j_terminal(2,message);}
++void d02_usb_stop(void){j_terminal(1,"shutdown");}
++/* Called from H before Scheduled. No wait or I/O in the safety path. */
++void d02_usb_request_stop(void){j_publish_end(1,"scheduled");}
++
++static bool j_arg(const char *key,uint32_t want)
++{
++    uint32_t v=0;
++    return PE_parse_boot_argn(key,&v,sizeof(v)) && v==want;
++}
++static bool j_conflict(const char *key)
++{
++    uint32_t v=0;
++    return PE_parse_boot_argn(key,&v,sizeof(v)) && v;
++}
++static void j_worker(void *arg,wait_result_t result)
++{
++    (void)arg;(void)result;
++    const char *bad=NULL;
++    if(!d02_usb_storage_ok())bad="root verification failed";
++    if(!bad)bad=uc_look_power();
++    if(!bad)bad=uc_look_core();
++    if(!bad)bad=uc_look_smmu();
++    if(!bad)bad=uc_memory();
++    if(!bad){
++        uc.state=UC_UP;
++        bad=uc_bring_up();
++        if(!bad && !d02_usb_storage_ok())bad="root recheck failed";
++        if(bad)uc_close_report(uc_close(true));
++    }
++    if(bad){
++        uc.state=UC_FAIL;
++        printf("J USB OFF %s\n",bad);
++        thread_terminate(current_thread());
++        return;
++    }
++    uc.state=UC_RUN;
++    uc_say("MU1 live + terminal ready");
++    __atomic_store_n(&j_ready,1,__ATOMIC_RELEASE);
++    for(;;){
++        if(!j_claim()){uc_wait(1000);continue;}
++        if(!__atomic_load_n(&j_ready,__ATOMIC_ACQUIRE)){j_drop();break;}
++        uint32_t request=__atomic_load_n(&j_request,__ATOMIC_ACQUIRE);
++        if(request){
++            (void)j_finish(request);
++            j_drop();
++            break;
++        }
++        uc.in_op=1;
++        (void)uc_follow(false);
++        bool busy=uc_round();
++        uc.in_op=0;
++        if(uc.errors>UC_ERRORS || uc.refused){
++            __atomic_store_n(&j_ready,0,__ATOMIC_RELEASE);
++            uc_close_report(uc_close(true));
++            uc.state=UC_FAIL;
++            j_drop();
++            break;
++        }
++        j_drop();
++        uc_wait(busy?1000:4000);
++    }
++    if(__atomic_load_n(&j_request,__ATOMIC_ACQUIRE)!=2 && uc.sm.restored)
++        printf("J USB closed whole=%u root_ok=%d\n",uc.whole,d02_usb_storage_ok());
++    thread_terminate(current_thread());
++}
++void d02_usb_start(void)
++{
++    thread_t thread=NULL;
++    if(!j_arg("muyu-usbcon",3) || !j_arg("muyu-usblate",2) || !j_arg("usb",0) ||
++       j_conflict("uke_usb") || j_conflict("qcom-usb-debug") || j_conflict("qcom-usb") ||
++       j_conflict("log") || j_conflict("sheng-log") || j_conflict("data-persist"))return;
++    uint64_t midr=__builtin_arm_rsr64("MIDR_EL1");
++    uint32_t part=(uint32_t)(midr>>4)&4095;
++    if(((midr>>24)&255)!=0x41 || part<0xd80 || part>0xd82)return;
++    if(__atomic_exchange_n(&j_started,1,__ATOMIC_ACQ_REL))return;
++    uc.level=3;
++    (void)PE_parse_boot_argn("muyu-id",&uc.id,sizeof(uc.id));
++    (void)PE_parse_boot_argn("muyu-run",&uc.run,sizeof(uc.run));
++    uc.start=mach_absolute_time();
++    uc.state=UC_LOOK;
++    if(kernel_thread_start(j_worker,NULL,&thread)!=KERN_SUCCESS){
++        uc.state=UC_FAIL;printf("J USB OFF worker\n");return;
++    }
++    thread_deallocate(thread);
++}
+diff --git a/package/JUsb.LICENSE b/package/JUsb.LICENSE
+new file mode 100644
+--- /dev/null
++++ b/package/JUsb.LICENSE
+@@ -0,0 +1,57 @@
++BSD-2-Clause-Patent. Copyright holders of the code UsbCon8.c is adapted from:
++  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++  Copyright (c) 2026, UniXNU-iceland contributors. All rights reserved.
++  Copyright (c) 2026, UniXNU-piano contributors.
++  OPPO-Pad-Mini-macOS-Release (GuangYiDing), commit 0ac6a21f.
++
++Copyright (c) <year>, <copyright holders>. All rights reserved.
++
++SPDX-License-Identifier: BSD-2-Clause-Patent
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice,
++   this list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice,
++   this list of conditions and the following disclaimer in the documentation
++   and/or other materials provided with the distribution.
++
++Subject to the terms and conditions of this license, each copyright holder
++and contributor hereby grants to those receiving rights under this license
++a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++(except for failure to satisfy the conditions of this license) patent
++license to make, have made, use, offer to sell, sell, import, and otherwise
++transfer this software, where such license applies only to those patent
++claims, already acquired or hereafter acquired, licensable by such copyright
++holder or contributor that are necessarily infringed by:
++
++(a) their Contribution(s) (the licensed copyrights of copyright holders and
++    non-copyrightable additions of contributors, in source or binary form)
++    alone; or
++
++(b) combination of their Contribution(s) with the work of authorship to
++    which such Contribution(s) was added by such copyright holder or
++    contributor, if, at the time the Contribution is added, such addition
++    causes such combination to be necessarily infringed. The patent license
++    shall not apply to any other combinations which include the
++    Contribution.
++
++Except as expressly stated above, no rights or licenses from any copyright
++holder or contributor is granted under this license, whether expressly, by
++implication, estoppel or otherwise.
++
++DISCLAIMER
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
++LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++POSSIBILITY OF SUCH DAMAGE.

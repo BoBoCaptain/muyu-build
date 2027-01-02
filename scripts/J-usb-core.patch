@@ -1,0 +1,8 @@
+diff --git a/scripts/build-sheng-source-storage.py b/scripts/build-sheng-source-storage.py
+--- a/scripts/build-sheng-source-storage.py
++++ b/scripts/build-sheng-source-storage.py
+@@ -249,3 +249,3 @@
+     sources = [base, device_source('D02Root.cpp'), device_source('D02Seed.cpp'),
+-               device_source('D02Read.c'),
++               device_source('D02Read.c'), device_source('JUsb.c'),
+                device_source('SourceStorage.cpp'), device_source('SourceRootPolicies.cpp'),
