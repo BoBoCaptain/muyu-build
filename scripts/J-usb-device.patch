@@ -97,7 +97,7 @@ new file mode 100644
 ++		}
 ++	}
 ++
-+ 	/* call machine-layer panic handler */
++ #if DEVELOPMENT || DEBUG
 diff --git a/package/JUsb.c b/package/JUsb.c
 new file mode 100644
 --- /dev/null
