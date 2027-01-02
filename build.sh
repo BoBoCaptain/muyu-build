@@ -54,7 +54,7 @@ cd ..
 fv=u/Build/ukePkg/DEBUG_CLANGPDB/FV
 test "$(stat -c %s "$fv/SILICIUM_UEFI.fd")" = 3145728
 find "$fv/Ffs" -iname '*DarwinBoot*' | grep -qi DarwinBoot
-if find "$fv/Ffs" -mindepth 1 -maxdepth 1 -printf '%f\n' | grep -Ei 'UfsDxe|60FB166A-7362-441E-8CB2-7A59BC5BDDA4|UsbMassStorage|PartitionDxe|SdccDxe|UsbMsdDxe'; then exit 1; fi
+if find "$fv/Ffs" -mindepth 1 -maxdepth 1 -printf '%f\n' | grep -Ei 'IortDtDxe|UfsDxe|60FB166A-7362-441E-8CB2-7A59BC5BDDA4|UsbMassStorage|PartitionDxe|SdccDxe|UsbMsdDxe'; then exit 1; fi
 cp "$fv/SILICIUM_UEFI.fd" product/
 python3 - <<'PY'
 from pathlib import Path

@@ -236,3 +236,25 @@ edit(driver/'DarwinBoot.c',[
       CpuDeadLoop(); for (;;) {}
     }''')])
 print('D02 RAM-only edits applied')
+# No Windows IORT updater on this target. The DSC includes PalawanPkg.
+for cfg in (pkg/'uke.fdf', Path('u/Silicon/Qualcomm/PalawanPkg/PalawanPkg.dsc.inc')):
+    src=cfg.read_text()
+    src,n=re.subn(r'(?m)^[ \t]*(?:INF[ \t]+)?QcomPkg/Drivers/IortDtDxe/IortDtDxe\.inf[ \t]*\n','',src)
+    assert n==1 and 'IortDtDxe.inf' not in src
+    cfg.write_text(src)
+si=Path('u/Silicon/Silicium/SiliciumPkg')
+for file,var,label,old,new in (
+    ('Sec/Sec.c','FrameBufferRegion','Display Reserved','if (FrameBufferRegion.Address != 0','if (FoundFrameBufferRegion && FrameBufferRegion.Address != 0'),
+    ('Sec/Sec.c','UefiMemoryRegion','DXE Heap','if (UefiMemoryBase == 0 && UefiMemorySize == 0)','if (!FoundUefiMemoryRegion || !UefiMemoryBase || !UefiMemorySize)'),
+    ('Drivers/SimpleFbDxe/SimpleFb.c','FrameBufferRegion','Display Reserved','if (!FrameBufferRegion.Address)','if (!FoundFrameBufferRegion || !FrameBufferRegion.Address || !FrameBufferRegion.Length)'),
+    ('Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c','FbRegion','Display Reserved','if (!FbRegion.Address && !FbRegion.Length)','if (!FoundFbRegion || !FbRegion.Address || !FbRegion.Length)')):
+    p=si/file
+    s=p.read_text()
+    decl=r'(EFI_MEMORY_REGION_DESCRIPTOR\s+'+var+r');'
+    s,n=re.subn(decl,r'\1 = {0};'+'\n  BOOLEAN Found'+var+';',s)
+    assert n==1 and s.count(old)==1
+    calls=['LocateMemoryRegionByName ("'+name+'", &'+var+')' for name in (label,label.replace(' ','_'))]
+    pair='  '+calls[0]+';\n  '+calls[1]+';'
+    assert s.count(pair)==1
+    checked='  Found'+var+' = !EFI_ERROR ('+calls[0]+') ||\n    !EFI_ERROR ('+calls[1]+');'
+    p.write_text(s.replace(pair,checked).replace(old,new))
