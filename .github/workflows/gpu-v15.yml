@@ -1,0 +1,30 @@
+name: MUYU GPU addon V15
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gpu:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'BoBoCaptain/muyu-build' && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          show-progress: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Compile and seal GPU addon
+        run: python3 -B -I scripts/gpu_v15.py
+      - name: Encrypted GPU component only
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sealed-gpu-V15-${{ github.run_id }}-${{ github.run_attempt }}-macos-26
+          path: sealed/gpu.tar.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
