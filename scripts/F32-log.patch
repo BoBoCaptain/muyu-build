@@ -1,0 +1,144 @@
+diff --git a/drivers/ArmCpu/D02Guard.h b/drivers/ArmCpu/D02Guard.h
+--- a/drivers/ArmCpu/D02Guard.h
++++ b/drivers/ArmCpu/D02Guard.h
+@@ -14,5 +14,5 @@
+ struct Scan {
+     bool zero=false;
+-    U seen=0, cpu=0, gpu=0;
++    U seen=0, cpu=0, gpu=0, cpuId=0, gpuId=0;
+     // 0..12 TM0 1..13, 13..15 TM1 1..3, 16..19 TM1 8..11
+     static constexpr U tm(U i){return i>=13;}
+@@ -25,5 +25,5 @@
+         seen|=1u<<i;
+         U &max=i<16?cpu:gpu;
+-        if(t>max)max=t;
++        if(t>max){max=t; (i<16?cpuId:gpuId)=i;}
+     }
+ };
+diff --git a/drivers/ArmCpu/D02Runtime.inc b/drivers/ArmCpu/D02Runtime.inc
+--- a/drivers/ArmCpu/D02Runtime.inc
++++ b/drivers/ArmCpu/D02Runtime.inc
+@@ -15,4 +15,42 @@
+ extern "C" { volatile U d02_evidence[8]; } // reason, cpu, gpu, valid, count, guard, voted, vote count
+
++// F32. H only publishes RAM records. Single sample producer, one USB
++// consumer. Stop has its own slot, even when there is no room for a sample.
++// No log lock, allocation, polling, formatting, extra MMIO or driver calls.
++static_assert(__atomic_always_lock_free(sizeof(T),nullptr),"need atomic 64-bit records");
++// Bits 0/11: tenths C, 22/26: scan IDs, 31: partial, 32: ms,
++// 53: last acknowledged GPU level, 55: edge flags or stop reason,
++// 59: Arm site, 63: stop. IDs are 0..15 CPU, 16..19 GPU.
++static T usbSlots[16],usbLast,usbStop,usbPrevious;
++static U usbHead,usbTail;
++static bool usbLogged;
++static inline T usbRecord(const Scan &s,T now){
++    const T ms=now>=state.start?(now-state.start)/(Hz/1000):0;
++    return T(s.cpu)|(T(s.gpu)<<11)|(T(s.cpuId)<<22)|(T(s.gpuId)<<26)
++        |(T(s.seen!=All)<<31)|((ms&0x1fffffULL)<<32)
++        |(T(__atomic_load_n(&d02_evidence[6],__ATOMIC_RELAXED)&3u)<<53);
++}
++static inline void usbSample(const Scan &s,T now,T record,bool lowEdge,bool offEdge){
++    const bool fast=s.cpu>=800 || s.gpu>=650;
++    if(usbLogged && now-usbPrevious<(fast?Hz/4:Hz) && !lowEdge && !offEdge)return;
++    const U head=__atomic_load_n(&usbHead,__ATOMIC_RELAXED);
++    if(head-__atomic_load_n(&usbTail,__ATOMIC_ACQUIRE)>=16)return;
++    usbLogged=true;usbPrevious=now;
++    usbSlots[head&15]=record|(T(lowEdge)<<55)|(T(offEdge)<<56);
++    __atomic_store_n(&usbHead,head+1,__ATOMIC_RELEASE);
++}
++// The USB thread is the sole consumer. The latest sample timestamp distinguishes
++// asynchronous failures from fresh samples. A zero temperature means no reading.
++extern "C" unsigned long long d02_h_usb_next(void);
++extern "C" unsigned long long d02_h_usb_next(void){
++    static T reported;
++    const T stop=__atomic_load_n(&usbStop,__ATOMIC_ACQUIRE);
++    if(stop && stop!=reported){reported=stop;return stop;}
++    const U tail=__atomic_load_n(&usbTail,__ATOMIC_RELAXED);
++    if(tail==__atomic_load_n(&usbHead,__ATOMIC_ACQUIRE))return 0;
++    const T out=usbSlots[tail&15];
++    __atomic_store_n(&usbTail,tail+1,__ATOMIC_RELEASE);
++    return out;
++}
+ extern "C" void console_write_unbuffered(char);
+ static volatile T noticeStart;
+@@ -50,4 +88,6 @@
+     __atomic_store_n(&level,0u,__ATOMIC_RELEASE);
+     d02_evidence[0]=why;
++    const T last=__atomic_load_n(&usbLast,__ATOMIC_ACQUIRE);
++    __atomic_store_n(&usbStop,last|(T(1)<<63)|(T(why)<<55)|(T(site)<<59),__ATOMIC_RELEASE);
+     __asm__ volatile("dsb sy" ::: "memory");
+     if(why==Arm || why==Clock || why==Late || why==Invalid || why==VoteFailed || why==Conflict)
+@@ -71,4 +111,6 @@
+                              __atomic_load_n(&confirmed,__ATOMIC_ACQUIRE)==1,
+                              __atomic_load_n(&quiet,__ATOMIC_ACQUIRE)!=0);
++    const T record=usbRecord(s,now);
++    __atomic_store_n(&usbLast,record,__ATOMIC_RELEASE);
+     if(reason!=Ready)halt(reason);
+     if((!wasLow && state.low) || (!wasOff && state.off)){
+@@ -82,6 +124,5 @@
+     // Post to the USB worker only. Never wait here or in halt(), even on timeout.
+     if(now>=state.start && now-state.start>=Plan-2*Hz)d02_usb_request_stop();
+-    if(!wasOff && state.off)IOLog("D02 H GPU submissions OFF gpu=%u\n",s.gpu);
+-    if(!wasLow && state.low)IOLog("D02 H cap=1 gpu=%u\n",s.gpu);
++    usbSample(s,now,record,!wasLow && state.low,!wasOff && state.off);
+ }
+ static void poll(void *,wait_result_t){
+@@ -157,5 +198,5 @@
+     __atomic_store_n(&d02::active,1u,__ATOMIC_RELEASE);
+     __atomic_store_n(&d02::confirmed,actual,__ATOMIC_RELEASE);
+-    d02::d02_evidence[6]=actual;
++    __atomic_store_n(&d02::d02_evidence[6],actual,__ATOMIC_RELAXED);
+     d02::d02_evidence[7]=d02::d02_evidence[7]+1;
+     if(!actual)d02::halt(d02::VoteFailed);
+diff --git a/package/JUsb.c b/package/JUsb.c
+--- a/package/JUsb.c
++++ b/package/JUsb.c
+@@ -1497,4 +1497,21 @@
+     __atomic_store_n(&j_wait_host,0u,__ATOMIC_RELEASE);
+ }
++// F32. Only J formats the H queue, outside endpoint ownership. printf
++// reaches the original serialized log_putc_locked -> d02_usb_log_char path.
++extern unsigned long long d02_h_usb_next(void);
++static void j_guard_log(void)
++{
++    const uint64_t r=d02_h_usb_next();
++    if(!r)return;
++    const unsigned cpu=r&2047u, gpu=(r>>11)&2047u;
++    const int ci=cpu?(int)((r>>22)&15):-1, gi=gpu?(int)((r>>26)&31):-1;
++    const unsigned code=(unsigned)(r>>55)&15u, site=(unsigned)(r>>59)&15u;
++    const bool stop=(r>>63)!=0;
++    printf("D02 H %s reason=%u site=%u sample_ms=%u cpu_dC=%u cpu_id=%d gpu_dC=%u gpu_id=%d hot_id=%d gpu_ack=%u partial=%u\n",
++        stop?"STOP":"TEMP",stop?code:0u,site,(unsigned)(r>>32)&0x1fffffu,
++        cpu,ci,gpu,gi,cpu>=gpu?ci:gi,(unsigned)(r>>53)&3u,(unsigned)(r>>31)&1u);
++    if(!stop && (code&2u))printf("D02 H GPU submissions OFF gpu=%u\n",gpu);
++    if(!stop && (code&1u))printf("D02 H cap=1 gpu=%u\n",gpu);
++}
+ static void j_worker(void *arg,wait_result_t result)
+ {
+@@ -1523,4 +1540,5 @@
+     __atomic_store_n(&j_ready,1,__ATOMIC_RELEASE);
+     for(;;){
++        if(!__atomic_load_n(&j_request,__ATOMIC_ACQUIRE))j_guard_log();
+         if(!j_claim()){uc_wait(1000);continue;}
+         if(!__atomic_load_n(&j_ready,__ATOMIC_ACQUIRE)){j_drop();break;}
+diff --git a/package/UkeSleep.cpp b/package/UkeSleep.cpp
+--- a/package/UkeSleep.cpp
++++ b/package/UkeSleep.cpp
+@@ -11,4 +11,6 @@
+ #include "ArmCpuSleep.h"
+
++extern "C" void proc_selfname(char *, int);
++extern "C" int proc_selfpid(void);
+ extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
+ extern "C" int armcpu_sleep_register_poll(const struct armcpu_sleep_poll *);
+@@ -54,4 +56,10 @@
+ extern "C" void d02_usb_stop(void);
+ int ukeHaltRestart(unsigned int type) {
++    char caller[17]={};
++    proc_selfname(caller,17);
++    caller[16]=0;
++    for(unsigned i=0;i<16 && caller[i];++i)
++        if((unsigned char)caller[i]<32 || (unsigned char)caller[i]>126)caller[i]='?';
++    printf("D02 PE_halt_restart type=%u pid=%d caller=%s\n",type,proc_selfpid(),caller[0]?caller:"UNKNOWN");
+     if (type == kPEHaltCPU || type == kPEUPSDelayHaltCPU) {
+         if (!gPsciHasOff) return -1;
