@@ -1,0 +1,93 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9275,13 +9275,25 @@
+ volatile int native_owner_firmlink_count = 0;
+ volatile int native_owner_firmlink_skipped = 0;
+ volatile int native_owner_firmlink_status = -1;
++
++static int
++d02_firmlink_id(vnode_t vp, vfs_context_t ctx, uint64_t *id)
++{
++	struct vnode_attr attr;
++	if (!vp) return 0;
++	VATTR_INIT(&attr);
++	VATTR_WANTED(&attr, va_fileid);
++	if (vnode_getattr(vp, &attr, ctx) || !VATTR_IS_SUPPORTED(&attr, va_fileid)) return 0;
++	*id = attr.va_fileid;
++	return 1;
++}
+ 
+ static int
+ native_owner_data_firmlinks(vfs_context_t ctx)
+ {
+ 	vnode_t list = NULLVP;
+ 	off_t size = 0;
+-	int error, resid = 0, linked = 0, skipped = 0, has_private = 0;
++	int error, resid = 0, linked = 0, already = 0, skipped = 0, has_private = 0;
+ 	char *buffer = NULL, *target_path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
+ 
+ 	error = vnode_lookup("/usr/share/firmlinks", 0, &list, ctx);
+@@ -9306,14 +9318,49 @@
+ 		vnode_t source = NULLVP, target = NULLVP;
+ 		int result = vnode_lookup(line, VNODE_LOOKUP_NOFOLLOW, &source, ctx);
+ 		if (!result) result = vnode_lookup(target_path, VNODE_LOOKUP_NOFOLLOW, &target, ctx);
+-		if (!result && (vnode_vtype(source) != VDIR || vnode_vtype(target) != VDIR ||
+-		    vnode_mount(source) == vnode_mount(target))) result = ENOTDIR;
++		if (!result && source == target && vnode_vtype(source) == VDIR) {
++			vnode_put(target);
++			vnode_put(source);
++			linked++;
++			already++;
++			if (!strcmp(line, "/private")) has_private = 1;
++			continue;
++		}
++		const int stype = source ? (int)vnode_vtype(source) : -1;
++		const int ttype = target ? (int)vnode_vtype(target) : -1;
++		const mount_t smp = source ? vnode_mount(source) : NULL;
++		const mount_t tmp = target ? vnode_mount(target) : NULL;
++		const int same_mount = (smp && tmp) ? (smp == tmp) : -1;
++		uint64_t sid = 0, tid = 0;
++		int sok = 0, tok = 0;
++		const int compare_ids = !result && source != target && same_mount == 1 &&
++		    stype == VDIR && ttype == VDIR;
++		if (compare_ids) {
++			sok = d02_firmlink_id(source, ctx, &sid);
++			tok = d02_firmlink_id(target, ctx, &tid);
++			if (sok && tok && sid == tid) {
++				vnode_put(target);
++				vnode_put(source);
++				linked++;
++				already++;
++				if (!strcmp(line, "/private")) has_private = 1;
++				continue;
++			}
++		}
++		if (!result && (stype != VDIR || ttype != VDIR || same_mount != 0)) result = ENOTDIR;
+ 		if (!result) result = vnode_setasfirmlink(source, target);
++		if (result) {
++			if (!compare_ids) {
++				sok = d02_firmlink_id(source, ctx, &sid);
++				tok = d02_firmlink_id(target, ctx, &tid);
++			}
++			printf("owner Data: firmlink %s -> %s not set: %d type=%d/%d same_mount=%d fileid=%llu/%llu valid=%d/%d\n",
++			    line, target_path, result, stype, ttype, same_mount,
++			    (unsigned long long)sid, (unsigned long long)tid, sok, tok);
++		}
+ 		if (target) vnode_put(target);
+ 		if (source) vnode_put(source);
+ 		if (result) {
+-			/* An entry for content this system does not ship (/AppleInternal) has no source or target. */
+-			printf("owner Data: firmlink %s -> %s not set: %d\n", line, target_path, result);
+ 			skipped++;
+ 			continue;
+ 		}
+@@ -9328,7 +9375,7 @@
+ 	native_owner_firmlink_count = linked;
+ 	native_owner_firmlink_skipped = skipped;
+ 	native_owner_firmlink_status = error;
+-	printf("owner Data: %d firmlinks set, %d skipped, status %d\n", linked, skipped, error);
++	printf("owner Data: %d firmlinks set, %d already, %d skipped, status %d\n", linked, already, skipped, error);
+ 	return error;
+ }
+ 

@@ -2,24 +2,32 @@ F30: the test account goes into the Data volume's memory overlay before launchd 
 
 The GPU addon may carry one more entry, account/list (format D02ACCT1, described in bsd/kern/d02_account.h). The addon's installer
 leaves it out. d02_account_prepare() runs when Data is mounted, its firmlinks are set and the addon is written. It checks the whole
-list and every place on the volume first, makes the entries, reads each one back, and takes everything away again when one fails.
+list and every place on the volume first, makes everything in one closed folder of its own, reads it back there, and only then moves it
+to its places. A move never writes over anything. When something fails, what was moved is moved back and the folder is thrown away.
 Without muyu-account=1 nothing happens. It refuses unless muyu-ro-root=1, native-ufs-root=0, data-persist=0 and Data is the disk of
 D02Root.cpp, whose writes stay in memory. Never fatal. Only the result is printed, never a path or contents.
 Apply last, after gpucache-system-shader-cache-view.patch and the board's own patches.
 
 diff --git a/bsd/kern/d02_account.h b/bsd/kern/d02_account.h
 new file mode 100644
-index 0000000..42ed2f0
+index 0000000..29be025
 --- /dev/null
 +++ b/bsd/kern/d02_account.h
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,633 @@
 +// SPDX-License-Identifier: MIT
 +/*
 + * F30: the test account, put into the Data volume's memory overlay before launchd starts. Rules only, no kernel call in here: the same
 + * file is compiled into the kernel (d02_account_kernel.h) and into the host test.
 + *
-+ * All or nothing. The whole list is checked first, then every place on the volume is looked at, and only then is the first entry made.
-+ * When something fails after that, everything that was made is taken away again and what was replaced is put back.
++ * All or nothing:
++ *   1. the whole list is checked, then every place on the volume is looked at; nothing is changed yet
++ *   2. everything is made in one closed folder of our own (D02A_STAGE, on the same memory overlay) and read back there
++ *   3. only when all of it is right is it moved to its places. A move never writes over anything: a new entry is moved only to a free
++ *      name, and one that replaces another changes places with it, so that the old one stays whole in our folder
++ *   4. everything is read back at its place, and our folder is taken away
++ * When 1 or 2 fails, no place of the list has been touched and our folder is thrown away. When 3 or 4 fails, what was moved is moved
++ * back first. The user's record is moved last and moved back first: without it there is no account, whatever else is there.
++ * Only what this boot made is ever taken away: `made` is set by the call that made it, `moved` by looking at the volume.
 + * Nothing in here prints a path or contents. The list holds a salted hash and the automatic login's password file.
 + *
 + * "account/list", little endian:
@@ -37,6 +45,8 @@ index 0000000..42ed2f0
 +#define D02A_DATA 4096u                         /* of one file */
 +#define D02A_TOTAL (1024u * 1024u)
 +#define D02A_REPLACED 3u
++#define D02A_STAGE "/private/var/db/.d02-account"
++#define D02A_STAGED 200u                        /* a path in there: the folder, "/", three digits, the rest of the entry's own path */
 +
 +enum d02a_kind { D02A_OTHER = 0, D02A_DIR = 1, D02A_FILE = 2, D02A_LINK = 3 };
 +enum d02a_flag { D02A_NEW = 0, D02A_REPLACE = 1, D02A_KEEP = 2 };
@@ -53,7 +63,7 @@ index 0000000..42ed2f0
 +	D02A_THERE = 9,         /* a new entry that is there already */
 +	D02A_MISSING = 10,      /* the entry to replace, or the folder above a new one, is missing or cannot be looked at */
 +	D02A_DIFFERENT = 11,    /* the entry to replace has another kind, owner, rights or contents */
-+	D02A_MAKE = 12,         /* making it failed */
++	D02A_MAKE = 12,         /* making or moving it failed */
 +	D02A_BACK = 13,         /* read back, it is not what the list says */
 +};
 +
@@ -69,24 +79,30 @@ index 0000000..42ed2f0
 +	uint64_t size;
 +};
 +struct d02a_space {
-+	uint8_t old[D02A_REPLACED][D02A_DATA], buffer[D02A_DATA];
++	uint8_t buffer[D02A_DATA];
 +};
 +struct d02a_work {                              /* too large for a kernel stack. All zero at the start, except space */
 +	struct d02a_space *space;
 +	struct d02a_item item[D02A_ENTRIES];
-+	uint8_t made[D02A_ENTRIES];
-+	uint32_t old_bytes[D02A_REPLACED];
++	uint8_t top[D02A_ENTRIES];              /* the first new folder that holds it, or itself: those are what is moved */
++	uint8_t made[D02A_ENTRIES], moved[D02A_ENTRIES], skip[D02A_ENTRIES], stage;
++	char from[D02A_STAGED];                 /* see d02a_staged() */
 +};
 +struct d02a_result {
 +	enum d02a_why why;
 +	uint32_t at, count, placed, skipped;    /* at: the entry that `why` is about, from 1. 0: the list as a whole */
-+	int error, undone;                      /* undone: 1 nothing of ours is left, 0 something could not be taken away */
++	int error;
++	int undone;                             /* 1 nothing of ours is left, 2 only in our folder, 0 the places are not as they were */
++	int left;                               /* all is placed, but our folder could not be taken away */
 +};
 +
 +/* What the includer brings. `look` never follows a link, in no part of the path. All of them: an errno value or 0. */
 +static struct d02a_entry d02a_look(void *env, const char *path);
 +static int d02a_read(void *env, const struct d02a_item *x, uint64_t size, uint8_t *to, uint32_t room, uint32_t *got);
-+static int d02a_make(void *env, const struct d02a_item *x);     /* D02A_REPLACE: in place of what is there, or may be there */
++/* Always a new one, an error when the name is taken. *made = 1 as soon as it is there by this call, whatever happens to it after that. */
++static int d02a_make(void *env, const struct d02a_item *x, uint8_t *made);
++/* swap: the two change places, both must be there. Otherwise `to` must be free. */
++static int d02a_move(void *env, const char *from, const char *to, int swap);
 +static int d02a_remove(void *env, const struct d02a_item *x);
 +static int d02a_late(void *env);
 +static void d02a_sha(const uint8_t *data, uint64_t bytes, uint8_t out[32]);
@@ -201,6 +217,9 @@ index 0000000..42ed2f0
 +			return 0;
 +		}
 +	}
++	if (!strncmp(path, D02A_STAGE, sizeof(D02A_STAGE) - 1)) {
++		return 0;
++	}
 +	if (!strcmp(path, "/Users/muyu")) {
 +		return 1;
 +	}
@@ -226,6 +245,9 @@ index 0000000..42ed2f0
 +	if (x->flag == D02A_REPLACE) {
 +		const int group = d02a_under(p, groups) && (!strcmp(p + sizeof(groups) - 1, "admin.plist") || !strcmp(p + sizeof(groups) - 1, "staff.plist"));
 +		if (!(group && x->kind == D02A_FILE) && !(x->kind == D02A_LINK && !strcmp(p, "/private/etc/localtime"))) {
++			return D02A_RULE;
++		}
++		if (d02a_same(x->old, x->sum)) {        /* the two must be told apart after the change */
 +			return D02A_RULE;
 +		}
 +	} else if (!d02a_zero(x->old, 32)) {
@@ -355,9 +377,9 @@ index 0000000..42ed2f0
 +	return d02a_same(have, sum) ? D02A_OK : D02A_DIFFERENT;
 +}
 +
-+/* The folder above a new entry: a real folder on Data, or one that an earlier entry makes. */
++/* The folder above a new entry: a real folder on Data, or one that an earlier entry makes. Sets top[i]. */
 +static enum d02a_why
-+d02a_above(void *env, const struct d02a_work *w, uint32_t i, int *error)
++d02a_above(void *env, struct d02a_work *w, uint32_t i, int *error)
 +{
 +	char up[D02A_PATH];
 +	strlcpy(up, w->item[i].path, sizeof(up));
@@ -368,6 +390,7 @@ index 0000000..42ed2f0
 +	up[n] = 0;
 +	for (uint32_t k = 0; k < i; k++) {
 +		if (w->item[k].kind == D02A_DIR && !strcmp(w->item[k].path, up)) {
++			w->top[i] = w->top[k];
 +			return D02A_OK;
 +		}
 +	}
@@ -379,43 +402,183 @@ index 0000000..42ed2f0
 +	return m.ram ? D02A_OK : D02A_NOTRAM;
 +}
 +
-+/* Takes away what was made, the last one first, and puts back what was replaced. 1: everything is as before. */
++/* Entry i as it is in our folder. The path is in w->from until the next call. */
++static struct d02a_item
++d02a_staged(struct d02a_work *w, uint32_t i)
++{
++	struct d02a_item y = w->item[i];
++	const uint32_t t = w->top[i];
++	const size_t n = sizeof(D02A_STAGE);            /* after the "/" */
++	strlcpy(w->from, D02A_STAGE "/000", sizeof(w->from));
++	w->from[n] = (char)('0' + t / 100);
++	w->from[n + 1] = (char)('0' + t / 10 % 10);
++	w->from[n + 2] = (char)('0' + t % 10);
++	strlcpy(w->from + n + 3, y.path + strlen(w->item[t].path), sizeof(w->from) - n - 3);
++	y.path = w->from;
++	return y;
++}
++/* What replaces another goes first: if this system cannot do that, nothing was moved yet. The user's record goes last. */
 +static int
-+d02a_undo(void *env, struct d02a_work *w, uint32_t count)
++d02a_turn(const struct d02a_item *x)
++{
++	return x->flag == D02A_REPLACE ? 0 : d02a_under(x->path, "/private/var/db/dslocal/nodes/Default/users/") ? 2 : 1;
++}
++/* Is entry i at its place, by this boot? Asked of the volume: a move may report an error and be done all the same. */
++static int
++d02a_moved(void *env, struct d02a_work *w, uint32_t i)
++{
++	const struct d02a_item y = d02a_staged(w, i);
++	uint32_t got = 0;
++	int error = 0;
++	if (y.flag == D02A_REPLACE) {
++		return d02a_check(env, &y, y.old, 0, w->space->buffer, &got, &error) == D02A_OK;
++	}
++	return d02a_look(env, y.path).error == ENOENT && !d02a_look(env, w->item[i].path).error;
++}
++static int
++d02a_is_back(void *env, struct d02a_work *w, uint32_t i)
++{
++	const struct d02a_item *const x = &w->item[i];
++	uint32_t got = 0;
++	int error = 0;
++	if (x->flag == D02A_REPLACE) {
++		return d02a_check(env, x, x->old, 0, w->space->buffer, &got, &error) == D02A_OK;
++	}
++	return d02a_look(env, x->path).error == ENOENT;
++}
++
++/* Everything in our folder, then all of it read back there. */
++static void
++d02a_build(void *env, struct d02a_work *w, struct d02a_result *r)
++{
++	const struct d02a_item stage = {.path = D02A_STAGE, .kind = D02A_DIR, .mode = 0700};
++	uint32_t got = 0;
++	r->at = 0;
++	if ((r->error = d02a_make(env, &stage, &w->stage))) {
++		r->why = D02A_MAKE;
++		return;
++	}
++	if (d02a_check(env, &stage, 0, 1, w->space->buffer, &got, &r->error)) {
++		r->why = D02A_BACK;
++		return;
++	}
++	for (uint32_t i = 0; i < r->count; i++) {
++		if (w->skip[i]) {
++			continue;
++		}
++		const struct d02a_item y = d02a_staged(w, i);
++		r->at = i + 1;
++		if ((r->error = d02a_make(env, &y, &w->made[i]))) {
++			r->why = D02A_MAKE;
++			return;
++		}
++	}
++	for (uint32_t i = 0; i < r->count; i++) {
++		if (w->skip[i]) {
++			continue;
++		}
++		const struct d02a_item y = d02a_staged(w, i);
++		r->at = i + 1;
++		if (d02a_check(env, &y, y.sum, 1, w->space->buffer, &got, &r->error)) {
++			r->why = D02A_BACK;
++			return;
++		}
++	}
++	r->at = 0;
++}
++
++/* From our folder to the places. What was moved in one turn is read back there before the next: the user's record goes when all else is right. */
++static void
++d02a_commit(void *env, struct d02a_work *w, struct d02a_result *r)
++{
++	uint32_t got = 0;
++	for (int turn = 0; turn < 3; turn++) {
++		for (uint32_t i = 0; i < r->count; i++) {
++			const struct d02a_item *const x = &w->item[i];
++			if (w->top[i] != i || w->skip[i] || d02a_turn(x) != turn) {
++				continue;
++			}
++			const struct d02a_item y = d02a_staged(w, i);
++			const int error = d02a_move(env, y.path, x->path, x->flag == D02A_REPLACE);
++			w->moved[i] = (uint8_t)d02a_moved(env, w, i);
++			if (w->moved[i] && !error) {
++				continue;
++			}
++			if (!w->moved[i] && error == EEXIST && x->flag == D02A_KEEP) {
++				w->skip[i] = 1;                 /* somebody else's mark stays as it is */
++				continue;
++			}
++			r->at = i + 1;
++			r->error = error;
++			r->why = !w->moved[i] && error == EEXIST ? D02A_THERE : D02A_MAKE;
++			return;
++		}
++		for (uint32_t i = 0; i < r->count; i++) {
++			const struct d02a_item *const x = &w->item[i];
++			if (!w->skip[i] && d02a_turn(&w->item[w->top[i]]) == turn &&
++			    d02a_check(env, x, x->sum, 1, w->space->buffer, &got, &r->error)) {
++				r->at = i + 1;
++				r->why = D02A_BACK;
++				return;
++			}
++		}
++	}
++}
++
++/* Moves back what was moved, the last one first. 1: every place is as it was. */
++static int
++d02a_back(void *env, struct d02a_work *w, uint32_t count)
 +{
 +	int clean = 1;
-+	uint32_t slot = 0, got = 0;
-+	int error = 0;
-+	for (uint32_t i = 0; i < count; i++) {
-+		slot += w->item[i].flag == D02A_REPLACE;
-+	}
-+	for (uint32_t i = count; i-- > 0;) {
-+		const struct d02a_item *const x = &w->item[i];
-+		slot -= x->flag == D02A_REPLACE;
-+		if (!w->made[i]) {
-+			continue;
-+		}
-+		if (x->flag == D02A_REPLACE) {
-+			struct d02a_item before = *x;
-+			before.data = w->space->old[slot];
-+			before.bytes = w->old_bytes[slot];
-+			if (d02a_make(env, &before) || d02a_check(env, &before, x->old, 1, w->space->buffer, &got, &error)) {
-+				clean = 0;
++	for (int turn = 2; turn >= 0; turn--) {
++		for (uint32_t i = count; i-- > 0;) {
++			const struct d02a_item *const x = &w->item[i];
++			if (!w->moved[i] || d02a_turn(x) != turn) {
++				continue;
 +			}
-+			continue;
-+		}
-+		(void)d02a_remove(env, x);
-+		if (d02a_look(env, x->path).error != ENOENT) {
-+			clean = 0;
++			/* Again only when the volume says that it is still at its place: changing places twice would undo the undoing. */
++			for (int tries = 0; w->moved[i] && tries < 3 && (!tries || d02a_moved(env, w, i)); tries++) {
++				const struct d02a_item y = d02a_staged(w, i);
++				(void)d02a_move(env, x->path, y.path, x->flag == D02A_REPLACE);
++				w->moved[i] = !d02a_is_back(env, w, i);
++			}
++			/* A new one that does not go back is taken away where it is, with what is in it. It is ours: the name was free. */
++			if (w->moved[i] && x->flag != D02A_REPLACE) {
++				for (uint32_t k = count; k-- > i;) {
++					if (w->top[k] == i && w->made[k] && !d02a_remove(env, &w->item[k])) {
++						w->made[k] = 0;
++					}
++				}
++				w->moved[i] = !d02a_is_back(env, w, i);
++			}
++			clean &= !w->moved[i];
 +		}
 +	}
 +	return clean;
 +}
 +
++/* Our folder with what is in it. An old one that could not be put back stays there. 1: nothing of it is left. */
++static int
++d02a_discard(void *env, struct d02a_work *w, uint32_t count, int placed)
++{
++	const struct d02a_item stage = {.path = D02A_STAGE, .kind = D02A_DIR, .mode = 0700};
++	if (!w->stage) {
++		return 1;
++	}
++	for (uint32_t i = count; i-- > 0;) {
++		if (w->made[i] && (!w->moved[w->top[i]] || (placed && w->item[i].flag == D02A_REPLACE))) {
++			const struct d02a_item y = d02a_staged(w, i);
++			(void)d02a_remove(env, &y);
++		}
++	}
++	(void)d02a_remove(env, &stage);
++	return d02a_look(env, D02A_STAGE).error == ENOENT;
++}
++
 +static void
 +d02a_run(void *env, struct d02a_work *w, struct d02a_result *r, const uint8_t *list, uint64_t bytes)
 +{
-+	uint32_t slot = 0, got = 0;
++	uint32_t got = 0;
 +	memset(r, 0, sizeof(*r));
 +	r->undone = 1;
 +	d02a_parse(w, r, list, bytes);
@@ -426,11 +589,11 @@ index 0000000..42ed2f0
 +	for (uint32_t i = 0; i < r->count; i++) {
 +		const struct d02a_item *const x = &w->item[i];
 +		r->at = i + 1;
++		w->top[i] = (uint8_t)i;
 +		if (x->flag == D02A_REPLACE) {
-+			if ((r->why = d02a_check(env, x, x->old, 0, w->space->old[slot], &got, &r->error))) {
++			if ((r->why = d02a_check(env, x, x->old, 0, w->space->buffer, &got, &r->error))) {
 +				return;
 +			}
-+			w->old_bytes[slot++] = got;
 +			continue;
 +		}
 +		if ((r->why = d02a_above(env, w, i, &r->error))) {
@@ -446,42 +609,50 @@ index 0000000..42ed2f0
 +			r->why = D02A_MISSING;
 +			return;
 +		}
++		w->skip[i] = !m.error;
 +	}
 +	r->at = 0;
++	const struct d02a_entry db = d02a_look(env, "/private/var/db"), mine = d02a_look(env, D02A_STAGE);
++	if (db.error || db.kind != D02A_DIR || !db.ram) {
++		r->error = db.error;
++		r->why = db.error || db.kind != D02A_DIR ? D02A_MISSING : D02A_NOTRAM;
++		return;
++	}
++	if (mine.error != ENOENT) {
++		r->error = mine.error;
++		r->why = mine.error ? D02A_MISSING : D02A_THERE;
++		return;
++	}
 +	if (d02a_late(env)) {                           /* the last look before the first change */
 +		r->why = D02A_LATE;
 +		return;
 +	}
-+	for (uint32_t i = 0; i < r->count && !r->why; i++) {
-+		const struct d02a_item *const x = &w->item[i];
-+		r->at = i + 1;
-+		if (x->flag == D02A_KEEP && !d02a_look(env, x->path).error) {
-+			r->skipped++;                   /* somebody else's mark stays as it is */
-+			continue;
-+		}
-+		w->made[i] = 1;
-+		if ((r->error = d02a_make(env, x))) {
-+			r->why = D02A_MAKE;
-+		} else if (d02a_check(env, x, x->sum, 1, w->space->buffer, &got, &r->error)) {
-+			r->why = D02A_BACK;
-+		} else {
-+			r->placed++;
-+		}
++	d02a_build(env, w, r);
++	if (!r->why && d02a_late(env)) {                /* and again before the first move */
++		r->why = D02A_LATE;
++	}
++	if (!r->why) {
++		d02a_commit(env, w, r);
 +	}
 +	if (r->why) {
-+		r->undone = d02a_undo(env, w, r->count);
-+		r->placed = 0;
++		const int clean = d02a_back(env, w, r->count);
++		const int gone = d02a_discard(env, w, r->count, 0);
++		r->undone = !clean ? 0 : gone ? 1 : 2;
 +		return;
 +	}
-+	r->at = 0;
++	r->left = !d02a_discard(env, w, r->count, 1);
++	for (uint32_t i = 0; i < r->count; i++) {
++		r->skipped += w->skip[i];
++	}
++	r->placed = r->count - r->skipped;
 +}
 +#endif
 diff --git a/bsd/kern/d02_account_kernel.h b/bsd/kern/d02_account_kernel.h
 new file mode 100644
-index 0000000..ec1bcb7
+index 0000000..53a9c1f
 --- /dev/null
 +++ b/bsd/kern/d02_account_kernel.h
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,394 @@
 +// SPDX-License-Identifier: APSL-2.0
 +/*
 + * F30: d02_account.h in the kernel. Included once by kern_exec.c, right before native_owner_macos_data_prepare(), which calls
@@ -489,6 +660,7 @@ index 0000000..ec1bcb7
 + * It runs on that one thread. Never fatal: whatever goes wrong, the boot goes on without the account.
 + * Only the memory overlay is written (D02Root.cpp keeps every write in memory). No system file, no signature check is touched.
 + */
++#include <sys/stdio.h>                          /* RENAME_* */
 +#include "d02_account.h"
 +
 +extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
@@ -616,7 +788,7 @@ index 0000000..ec1bcb7
 +	}
 +}
 +static int
-+d02a_make_node(const char *path, const char *to, uint32_t mode, vfs_context_t ctx)
++d02a_make_node(const char *path, const char *to, uint32_t mode, uint8_t *made, vfs_context_t ctx)
 +{
 +	struct nameidata *nd = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
 +	struct vnode_attr va;
@@ -647,6 +819,7 @@ index 0000000..ec1bcb7
 +			error = vn_create(dvp, &vp, nd, &va, 0, 0, NULL, ctx);
 +		}
 +		if (!error) {
++			*made = 1;
 +			d02a_names(vp, dvp, nd);
 +		}
 +	} else {
@@ -661,6 +834,7 @@ index 0000000..ec1bcb7
 +		}
 +		if (!error) {
 +			error = VNOP_SYMLINK(dvp, &vp, &nd->ni_cnd, &va, __DECONST(char *, to), ctx);
++			*made = !error;
 +		}
 +		if (!error && vp) {
 +			error = vnode_setattr_fallback(vp, &va, ctx);
@@ -684,7 +858,7 @@ index 0000000..ec1bcb7
 +}
 +
 +static int
-+d02a_make(void *env, const struct d02a_item *x)
++d02a_make(void *env, const struct d02a_item *x, uint8_t *made)
 +{
 +	struct d02a_kernel *const k = env;
 +	struct vnode_attr va;
@@ -702,16 +876,10 @@ index 0000000..ec1bcb7
 +		}
 +		memcpy(to, x->data, x->bytes);
 +		to[x->bytes] = 0;
-+		if (x->flag == D02A_REPLACE) {
-+			error = unlink1(k->ctx, NULLVP, CAST_USER_ADDR_T(x->path), UIO_SYSSPACE, 0);
-+			if (error && error != ENOENT) {
-+				return error;
-+			}
-+		}
-+		return d02a_make_node(x->path, to, 0, k->ctx);
++		return d02a_make_node(x->path, to, 0, made, k->ctx);
 +	}
 +	if (x->kind == D02A_DIR) {
-+		error = d02a_make_node(x->path, NULL, x->mode, k->ctx);
++		error = d02a_make_node(x->path, NULL, x->mode, made, k->ctx);
 +		if (!error) {
 +			error = vnode_lookup(x->path, D02A_NO_LINKS, &vp, k->ctx);
 +		}
@@ -722,11 +890,11 @@ index 0000000..ec1bcb7
 +		return error;
 +	}
 +	/* A new file is closed for others until its owner and rights are set. */
-+	const int flags = FWRITE | (x->flag == D02A_REPLACE ? 0 : O_CREAT | O_EXCL);
-+	error = vnode_open(x->path, flags, 0600, D02A_NO_LINKS, &vp, k->ctx);
++	error = vnode_open(x->path, FWRITE | O_CREAT | O_EXCL, 0600, D02A_NO_LINKS, &vp, k->ctx);
 +	if (error) {
 +		return error;
 +	}
++	*made = 1;
 +	if (x->bytes) {
 +		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)x->data, (int)x->bytes, 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
 +		    vfs_context_ucred(k->ctx), &left, vfs_context_proc(k->ctx));
@@ -735,14 +903,33 @@ index 0000000..ec1bcb7
 +		}
 +	}
 +	if (!error) {
-+		VATTR_SET(&va, va_data_size, x->bytes);         /* what was there before may have been longer */
 +		error = vnode_setattr(vp, &va, k->ctx);
 +	}
 +	const int closed = vnode_close(vp, FWRITE, k->ctx);
 +	return error ? error : closed;
 +}
 +
-+/* Only for what d02a_make() made in this boot. */
++/*
++ * renameatx_np() of vfs_syscalls.c, with its own locks and checks. Both paths are on Data, so nothing is copied. Without `swap` the
++ * kernel refuses a name that is taken. The two paths go into the last KiB of the scratch page (0xc00, as native_gpu_addon_parents()).
++ */
++static int
++d02a_move(void *env, const char *from, const char *to, int swap)
++{
++	struct d02a_kernel *const k = env;
++	struct renameatx_np_args request = {.fromfd = AT_FDCWD, .from = k->scratch + 0xc00, .tofd = AT_FDCWD, .to = k->scratch + 0xe00,
++		                            .flags = RENAME_NOFOLLOW_ANY | (swap ? RENAME_SWAP : RENAME_EXCL)};
++	int32_t result = 0;
++	int error;
++	_Static_assert(D02A_STAGED <= 0x200, "two paths in the last KiB");
++	error = copyout(from, request.from, strlen(from) + 1);
++	if (!error) {
++		error = copyout(to, request.to, strlen(to) + 1);
++	}
++	return error ? error : renameatx_np(k->p, &request, &result);
++}
++
++/* Only for what this boot made or has in its own folder. */
 +static int
 +d02a_remove(void *env, const struct d02a_item *x)
 +{
@@ -842,9 +1029,10 @@ index 0000000..ec1bcb7
 +	}
 +	/* The result only. No path, no contents. */
 +	if (r.why) {
-+		printf("D02 account refused item=%u why=%u error=%d undo=%s\n", r.at, r.why, r.error, r.undone ? "clean" : "INCOMPLETE");
++		printf("D02 account refused item=%u why=%u error=%d undo=%s\n", r.at, r.why, r.error,
++		    r.undone == 1 ? "clean" : r.undone ? "STAGE" : "INCOMPLETE");
 +	} else {
-+		printf("D02 account placed=%u of %u skipped=%u\n", r.placed, r.count, r.skipped);
++		printf("D02 account placed=%u of %u skipped=%u%s\n", r.placed, r.count, r.skipped, r.left ? " stage=left" : "");
 +	}
 +	if (list) {
 +		bzero(list, bytes);

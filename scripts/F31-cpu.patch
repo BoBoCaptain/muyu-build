@@ -1,0 +1,142 @@
+diff --git a/package/ThermalProbe.cpp b/package/ThermalProbe.cpp
+--- a/package/ThermalProbe.cpp
++++ b/package/ThermalProbe.cpp
+@@ -10,6 +10,7 @@
+ #include <kern/thread.h>
+ #include <kern/clock.h>
+ #include <mach/mach_time.h>
++#include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include "ThermalProbe.h"
+ #include "CpuFreqSnapshot.h"
+@@ -30,8 +31,13 @@
+ 
+ namespace {
+ constexpr uint64_t kDomainBase[3] = {0x17d91000, 0x17d92000, 0x17d93000};
+-constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7}, kDomainCpus[3] = {3, 4, 1};
+-constexpr unsigned kCpus = 8;
++// D02: the watchdog owns physical CPU 2. These are logical indices.
++constexpr unsigned kDomainFirstCpu[3] = {0, 2, 6}, kDomainCpus[3] = {2, 4, 1};
++constexpr unsigned kCpus = 7;
++static_assert(kDomainFirstCpu[2] + kDomainCpus[2] == kCpus, "thermal CPU bounds");
++// ArmCpu checks the optional four-core ADT (physical 0,1,3,7).
++unsigned firstCpu(unsigned d, bool four) {return four && d == 2 ? 3u : kDomainFirstCpu[d];}
++unsigned domainCpus(unsigned d, bool four) {return four && d == 1 ? 1u : kDomainCpus[d];}
+ constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegPerfState = 0x320;
+ constexpr uint32_t kRegNearIntrClr[3] = {0x300, 0x304, 0x30c};
+ constexpr unsigned kLutEntries = 40;
+@@ -90,13 +96,15 @@
+     }
+ }
+ 
+-bool busyShares(unsigned busy[3]) {
++bool busyShares(unsigned busy[3], int maxCpu, bool four) {
+     const uint64_t t = mach_absolute_time(), dt = t - gLastAbs;
+     const bool measured = gLastAbs != 0 && dt != 0;
+     gLastAbs = t;
+     for (unsigned d = 0; d < 3; ++d) {
+         busy[d] = 0;
+-        for (unsigned c = kDomainFirstCpu[d]; c < kDomainFirstCpu[d] + kDomainCpus[d]; ++c) {
++        const unsigned first = firstCpu(d, four);
++        for (unsigned c = first; c < first + domainCpus(d, four); ++c) {
++            if (c >= kCpus || (int)c > maxCpu) continue;
+             const uint64_t idle = sheng_cpu_idle_mach((int)c), spent = idle - gLastIdle[c];
+             gLastIdle[c] = idle;
+             if (!measured) continue;
+@@ -109,16 +117,21 @@
+ 
+ void sampleDomains() {
+     unsigned busy[3] = {0, 0, 0};
+-    const bool measured = busyShares(busy);
++    const int maxCpu = (int)ml_get_max_cpu_number();
++    const bool four = ml_get_topology_info()->num_cpus == 4;
++    const bool measured = busyShares(busy, maxCpu, four);
+     const uint32_t pending = gGicd.va ? rd(gGicd, kGicdIspendr1) : 0;
+     for (unsigned d = 0; d < 3; ++d) {
++        const unsigned first = firstCpu(d, four);
++        if ((int)first > maxCpu) continue;
+         const Window &w = gDomain[d];
+         if (!w.va) continue;
+         const uint32_t enable = rd(w, kRegEnable) & 1, ctrl = rd(w, kRegDcvsCtrl);
+         const uint32_t running = (rd(w, kRegDomainState) & 0xff) * kXoKHz;
+         uint32_t voted = 0;
+-        const unsigned rows = (ctrl & 1) ? kDomainCpus[d] : 1;
++        const unsigned rows = (ctrl & 1) ? domainCpus(d, four) : 1;
+         for (unsigned i = 0; i < rows; ++i) {
++            if ((int)(first + i) > maxCpu) continue;
+             const uint32_t level = rd(w, kRegPerfState + 4 * i);
+             if (level >= kLutEntries) continue;
+             const uint32_t khz = thermal_lut_khz(rd(w, kRegFreqLut + 4 * level));
+diff --git a/package/GpuPowerProbe.cpp b/package/GpuPowerProbe.cpp
+--- a/package/GpuPowerProbe.cpp
++++ b/package/GpuPowerProbe.cpp
+@@ -1578,9 +1578,15 @@
+ void ipiSelfTest() {
+     if (!armcpu_ipi_selftest || !&armcpu_ipi_interrupts) {setRow(2, "IPI nolink"); return;}
+     unsigned mask = 0;
+-    for (unsigned cpu = 0; cpu < 8; ++cpu) {
++    const auto *topology = ml_get_topology_info();
++    const int maxCpu = (int)ml_get_max_cpu_number();
++    for (unsigned logical = 0; logical < topology->num_cpus && logical < 7; ++logical) {
++        if ((int)logical > maxCpu) continue;
++        const uint32_t aff = topology->cpus[logical].phys_id;
++        if (aff > 0x700u || (aff & 0xffu) || aff == 0x200u) continue;
++        const unsigned cpu = aff >> 8; // Preserve physical bits in the diagnostic mask.
+         const uint64_t received = armcpu_ipi_interrupts;
+-        armcpu_ipi_selftest(uint64_t(cpu) << 8);
++        armcpu_ipi_selftest(aff);
+         for (unsigned wait = 0; wait < 20 && armcpu_ipi_interrupts == received; ++wait) IOSleep(1);
+         if (armcpu_ipi_interrupts != received) mask |= 1u << cpu;
+     }
+diff --git a/drivers/ArmCpu/ArmCpu.cpp b/drivers/ArmCpu/ArmCpu.cpp
+--- a/drivers/ArmCpu/ArmCpu.cpp
++++ b/drivers/ArmCpu/ArmCpu.cpp
+@@ -885,14 +885,17 @@
+       armcpu_irq_phase=4;
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase=5;
+-    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
+-      armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
+-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
+-      wokenBy (core, 1);
+-      ipiTaken (core, fromIdle);
+-      armcpu_irq_phase = 4;
+-      if (ipi_handler != nullptr) { ipi_handler (); }
+-      armcpu_irq_phase = 5;
++    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + ARMCPU_SMP_SLOTS) {
++      // Acknowledge reserved slots as before, but only deliver IPIs for selected CPUs.
++      if ((id & 0xffffff) - kIpiSpiBase < ml_get_topology_info ()->num_cpus) {
++        armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
++        armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
++        wokenBy (core, 1);
++        ipiTaken (core, fromIdle);
++        armcpu_irq_phase = 4;
++        if (ipi_handler != nullptr) { ipi_handler (); }
++        armcpu_irq_phase = 5;
++      }
+     } else {
+       const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
+       core.deviceInterrupts = core.deviceInterrupts + 1;
+@@ -1063,8 +1066,9 @@
+ 
+ extern "C" void armcpu_ipi_selftest (uint64_t aff)
+ {
++  if (aff == 0x200 || aff > 0x700 || (aff & 0xff)) return;
+   const int logical = ml_get_cpu_number (static_cast<uint32_t> (aff));
+-  if (logical < 0 || logical >= 8) return;
++  if (logical < 0 || logical >= 7 || logical > static_cast<int> (ml_get_max_cpu_number ())) return;
+   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
+   armcpu_ipi_selftest_sent = armcpu_ipi_selftest_sent + 1;
+   if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> (logical)); return; }
+diff --git a/scripts/gen-touch-firmware.py b/scripts/gen-touch-firmware.py
+--- a/scripts/gen-touch-firmware.py
++++ b/scripts/gen-touch-firmware.py
+@@ -24,7 +24,7 @@
+         if len(sys.argv) > 1:
+             raise SystemExit('Specify a path or MUYU_TOUCH_PANEL, not both')
+     path = Path(sys.argv[1]) if len(sys.argv) > 1 else CACHE / f'novatek_nt36532_o81_fw_{panel or "tm"}.bin'
+-    data = path.read_bytes() if path.is_file() else b''
++    data = b''  # D02 cloud builds reserve the slot; only local assembly supplies firmware.
+     if panel is not None and len(data) != SLOT_BYTES:
+         raise SystemExit(f'MUYU_TOUCH_PANEL={panel} requires {path.name} ({SLOT_BYTES} bytes)')
+     OUT.mkdir(parents=True, exist_ok=True)

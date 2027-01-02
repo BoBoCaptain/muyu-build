@@ -46,6 +46,11 @@ def check_symbols(symbols):
         for suffix in ('','_size'):
             require(symbols.count(name+suffix)==1)
 
+def check_touch_slot(raw):
+    marker=b'UKEFW_TCH_SLOT0\x00'
+    require(raw.count(marker)==1)
+    require(raw.startswith(marker.ljust(245760,b'\x00'),raw.index(marker)))
+
 def link_evidence(out, native):
     """Keep final ld object indices. Input lists are supplementary, not a live-object verdict."""
     tree=out/'tree'
@@ -131,6 +136,7 @@ def pack(out,work,versions):
     obj=json.loads(files['assembly.json'].read_text())
     require(obj['native_sha256']==digest(native))
     args=obj['adt_input']['payload']['kernel_args']
+    require(not any(x.lstrip('-').split('=')[0]=='muyu-account' for x in args))
     require(not any(x.lstrip('-').split('=')[0] in ('no-lc','native-ufs-allow-unverified') for x in args))
     require(all(args.count(x)==1 for x in ('muyu-ro-root=1','native-source-storage=0','native-ufs-root=0','data-persist=0')))
     require(all(obj['argv'].count(x)==1 for x in ['$NATIVE','$CACHE','$TOOL','$OUTPUT']))
@@ -140,6 +146,8 @@ def pack(out,work,versions):
     symbols=subprocess.check_output(['xcrun','nm','-j','-U',native],text=True,errors='backslashreplace').splitlines()
     check_symbols(symbols)
     raw=native.read_bytes()
+    check_touch_slot(raw)
+    check_touch_slot(files['kernel.macho'].read_bytes())
     for role in ('GMU','SQE','ZAP'):
         require(raw.count(('UKEFW_'+role+'_SLOT0\0').encode())==1)
     files['versions.json']=work/'versions.json'
