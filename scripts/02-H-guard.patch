@@ -758,7 +758,7 @@ diff --git a/drivers/ArmCpu/D02Runtime.inc b/drivers/ArmCpu/D02Runtime.inc
 new file mode 100644
 --- /dev/null
 +++ b/drivers/ArmCpu/D02Runtime.inc
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,157 @@
 +// SPDX-License-Identifier: MIT
 +// Included once, in ArmCpu.cpp after cleanToMemory and psciCall.
 +#include "D02Guard.h"
@@ -773,12 +773,44 @@ new file mode 100644
 +static OSSharedPtr<IOMemoryMap> maps[2];
 +extern "C" { volatile U d02_evidence[8]; } // reason, cpu, gpu, valid, count, guard, voted, vote count
 +
-+[[noreturn]] static void halt(U why){
++extern "C" void console_write_unbuffered(char);
++static volatile T noticeStart;
++static volatile U sensorsReady;
++static void notice(U code){
++    T first=0, now=counter();
++    if(!now)return;
++    if(__atomic_compare_exchange_n(&noticeStart,&first,now,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)){
++        first=now;
++        for(const char *p="\nD02 H STOP reason=";*p;++p)console_write_unbuffered(*p);
++        if(code>=10)console_write_unbuffered(char('0'+code/10));
++        console_write_unbuffered(char('0'+code%10));
++        console_write_unbuffered('\n');
++    }
++    T last=now, next=now;
++    U stuck=0;
++    for(;;){
++        now=counter();
++        if(now<last || now-first>=2*Hz || (state.start && now-state.start>=Plan))return;
++        if(now!=last)stuck=0;
++        else if(++stuck>=100000)return;
++        last=now;
++        if(now>=next && __atomic_load_n(&sensorsReady,__ATOMIC_ACQUIRE)){
++            Scan s;
++            for(U i=0;i<20;++i){
++                s.add(i,tm[Scan::tm(i)][0xa0/4+Scan::slot(i)]);
++                if(s.cpu>=850 || s.gpu>=850)return;
++            }
++            next=now+Hz/1000;
++        }
++    }
++}
++[[noreturn]] static void halt(U why,U site=0){
 +    __atomic_store_n(&stopped,why,__ATOMIC_RELEASE);
 +    __atomic_store_n(&level,0u,__ATOMIC_RELEASE);
 +    d02_evidence[0]=why;
 +    __asm__ volatile("dsb sy" ::: "memory");
-+    // Do not wait for console, I/O, userland or the GPU to drain.
++    if(why==Arm || why==Clock || why==Late || why==Invalid || why==VoteFailed || why==Conflict)
++        notice(site?site:why);
 +    (void)psciCall(false,0x84000008ULL,0,0,0);
 +    for(;;)(void)psciCall(false,0x84000009ULL,0,0,0);
 +}
@@ -814,23 +846,23 @@ new file mode 100644
 +}
 +static void start(){
 +    bool hvc=false;
-+    if((armcpu_boot_mpidr&0xffffffu)==Core || ticket.due || gCounterHz!=Hz || !psciConduit(&hvc) || hvc)halt(Arm);
++    if((armcpu_boot_mpidr&0xffffffu)==Core || ticket.due || gCounterHz!=Hz || !psciConduit(&hvc) || hvc)halt(Arm,11);
 +    const T t=counter();
 +    if(!t || t>~T(0)-Bite)halt(Clock);
 +    state.start=state.last=t;
 +    __atomic_store_n(&lastTick,t,__ATOMIC_RELEASE);
 +    ticket.due=t+Bite;
-+    const auto entry=ml_static_vtop(reinterpret_cast<vm_offset_t>(&d02_bite_entry));
++    const auto entry=ml_static_vtop(reinterpret_cast<vm_offset_t>(d02_bite_entry));
 +    const auto data=ml_static_vtop(reinterpret_cast<vm_offset_t>(&ticket));
-+    if(!entry || (entry&255) || !data || (data&127))halt(Arm);
++    if(!entry || (entry&255) || !data || (data&127))halt(Arm,12);
 +    cleanToMemory(&ticket,sizeof ticket);
-+    cleanToMemory(reinterpret_cast<const void *>(&d02_bite_entry),128);
-+    if(psciCall(false,0xc4000003ULL,Core,entry,data)!=0)halt(Arm);
++    cleanToMemory(d02_bite_entry,128);
++    if(psciCall(false,0xc4000003ULL,Core,entry,data)!=0)halt(Arm,13);
 +    T ack=0;
 +    do {
 +        __asm__ volatile("dc ivac,%0\n\tdsb sy" :: "r"(&ticket):"memory");
 +        ack=ticket.ack;
-+        if(counter()-t>=Pulse)halt(Arm);
++        if(counter()-t>=Pulse)halt(Arm,14);
 +    }while(!ack);
 +    if(ack<t || ack>counter() || ticket.due!=t+Bite)halt(Clock);
 +    d02_evidence[5]=Core;
@@ -842,9 +874,10 @@ new file mode 100644
 +        if(!maps[i] || !maps[i]->getVirtualAddress())halt(Invalid);
 +        tm[i]=reinterpret_cast<volatile U *>(maps[i]->getVirtualAddress());
 +    }
++    __atomic_store_n(&sensorsReady,1u,__ATOMIC_RELEASE);
 +    sample();
 +    thread_t thread=nullptr;
-+    if(kernel_thread_start(poll,nullptr,&thread)!=KERN_SUCCESS)halt(Arm);
++    if(kernel_thread_start(poll,nullptr,&thread)!=KERN_SUCCESS)halt(Arm,15);
 +    thread_deallocate(thread);
 +    IOLog("D02 H armed core=200 start=%llu ack=%llu due=%llu hz=19200000 plan=1800 bite=2100 cpu=850 gpu=650/700\n",t,ack,ticket.due);
 +}
@@ -892,7 +925,7 @@ new file mode 100644
 +// Arm64 Mach-O. One aligned, physically contiguous, pinned text fragment.
 +// CPU_ON context points to an isolated cache line. No stack, MMU or XNU calls.
 +// Keep deadline exclusively in x19 after the one load. Never poll a mailbox.
-+extern "C" void d02_bite_entry(void);
++extern "C" char d02_bite_entry[];
 +__asm__(
 +".text\n"
 +".p2align 8\n"
