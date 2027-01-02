@@ -77,7 +77,8 @@ def link_evidence(out, native):
             require(i not in objects)
             objects[i]=base(m[2])
             line='[{:3d}] {}'.format(i,objects[i])
-        line=re.sub(r'/(?:Users|home|private/var|Volumes|var/folders|tmp)/[^\s]*?/(?![^\s]*/)', '<build>:',line)
+        # Also redact embedded literals, including single-component paths and spaces.
+        line=re.sub(r'/(?:Users|home|private/var|Volumes|var/folders|tmp)/[^\n]*','<build>',line)
         normalized.append(line)
     require(objects and any('d02_ufs_bind' in line for line in lines)
             and any('d02_ufs_read' in line for line in lines)
