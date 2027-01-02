@@ -1,0 +1,895 @@
+F30: the test account goes into the Data volume's memory overlay before launchd starts (muyu-account=1).
+
+The GPU addon may carry one more entry, account/list (format D02ACCT1, described in bsd/kern/d02_account.h). The addon's installer
+leaves it out. d02_account_prepare() runs when Data is mounted, its firmlinks are set and the addon is written. It checks the whole
+list and every place on the volume first, makes the entries, reads each one back, and takes everything away again when one fails.
+Without muyu-account=1 nothing happens. It refuses unless muyu-ro-root=1, native-ufs-root=0, data-persist=0 and Data is the disk of
+D02Root.cpp, whose writes stay in memory. Never fatal. Only the result is printed, never a path or contents.
+Apply last, after gpucache-system-shader-cache-view.patch and the board's own patches.
+
+diff --git a/bsd/kern/d02_account.h b/bsd/kern/d02_account.h
+new file mode 100644
+index 0000000..42ed2f0
+--- /dev/null
++++ b/bsd/kern/d02_account.h
+@@ -0,0 +1,463 @@
++// SPDX-License-Identifier: MIT
++/*
++ * F30: the test account, put into the Data volume's memory overlay before launchd starts. Rules only, no kernel call in here: the same
++ * file is compiled into the kernel (d02_account_kernel.h) and into the host test.
++ *
++ * All or nothing. The whole list is checked first, then every place on the volume is looked at, and only then is the first entry made.
++ * When something fails after that, everything that was made is taken away again and what was replaced is put back.
++ * Nothing in here prints a path or contents. The list holds a salted hash and the automatic login's password file.
++ *
++ * "account/list", little endian:
++ *   "D02ACCT1", u32 entries, u32 0, u64 bytes of the whole list
++ *   per entry: u32 kind, flags, mode, uid, gid, path bytes (with its NUL), data bytes, 0; SHA-256 of the data; SHA-256 of what is replaced
++ *              the path and then the data, each padded with zeros to 8 bytes
++ *   SHA-256 of everything before it
++ */
++#ifndef D02_ACCOUNT_H
++#define D02_ACCOUNT_H
++
++#define D02A_NAME "account/list"                /* its name in the GPU addon */
++#define D02A_ENTRIES 128u
++#define D02A_PATH 160u                          /* with the NUL */
++#define D02A_DATA 4096u                         /* of one file */
++#define D02A_TOTAL (1024u * 1024u)
++#define D02A_REPLACED 3u
++
++enum d02a_kind { D02A_OTHER = 0, D02A_DIR = 1, D02A_FILE = 2, D02A_LINK = 3 };
++enum d02a_flag { D02A_NEW = 0, D02A_REPLACE = 1, D02A_KEEP = 2 };
++enum d02a_why {
++	D02A_OK = 0,
++	D02A_FORMAT = 1,        /* the list is missing, cut off or not in this format */
++	D02A_SUM = 2,           /* a SHA-256 in the list does not fit its contents */
++	D02A_PLACE = 3,         /* a path that is not allowed */
++	D02A_RULE = 4,          /* kind, flag, owner or rights that are not allowed, or a path that is there twice */
++	D02A_WORDS = 5,         /* the boot words do not say that Data is in memory only */
++	D02A_NOTRAM = 6,        /* Data is not the memory overlay */
++	D02A_LATE = 7,          /* launchd or opendirectoryd runs already */
++	D02A_MEMORY = 8,
++	D02A_THERE = 9,         /* a new entry that is there already */
++	D02A_MISSING = 10,      /* the entry to replace, or the folder above a new one, is missing or cannot be looked at */
++	D02A_DIFFERENT = 11,    /* the entry to replace has another kind, owner, rights or contents */
++	D02A_MAKE = 12,         /* making it failed */
++	D02A_BACK = 13,         /* read back, it is not what the list says */
++};
++
++struct d02a_item {
++	const char *path;
++	const uint8_t *data, *sum, *old;
++	uint32_t kind, flag, mode, uid, gid, bytes;
++};
++struct d02a_entry {
++	int error;
++	uint32_t kind, uid, gid, mode;
++	int ram;                                /* on the mounted Data volume, and that can be written */
++	uint64_t size;
++};
++struct d02a_space {
++	uint8_t old[D02A_REPLACED][D02A_DATA], buffer[D02A_DATA];
++};
++struct d02a_work {                              /* too large for a kernel stack. All zero at the start, except space */
++	struct d02a_space *space;
++	struct d02a_item item[D02A_ENTRIES];
++	uint8_t made[D02A_ENTRIES];
++	uint32_t old_bytes[D02A_REPLACED];
++};
++struct d02a_result {
++	enum d02a_why why;
++	uint32_t at, count, placed, skipped;    /* at: the entry that `why` is about, from 1. 0: the list as a whole */
++	int error, undone;                      /* undone: 1 nothing of ours is left, 0 something could not be taken away */
++};
++
++/* What the includer brings. `look` never follows a link, in no part of the path. All of them: an errno value or 0. */
++static struct d02a_entry d02a_look(void *env, const char *path);
++static int d02a_read(void *env, const struct d02a_item *x, uint64_t size, uint8_t *to, uint32_t room, uint32_t *got);
++static int d02a_make(void *env, const struct d02a_item *x);     /* D02A_REPLACE: in place of what is there, or may be there */
++static int d02a_remove(void *env, const struct d02a_item *x);
++static int d02a_late(void *env);
++static void d02a_sha(const uint8_t *data, uint64_t bytes, uint8_t out[32]);
++static int d02a_word(const char *name, uint32_t want);          /* this boot word is there and has this value */
++
++/* 0: not asked for, do nothing and say nothing. 1: go on. -1: asked for, but Data would not be in memory only. */
++static int
++d02a_wanted(void)
++{
++	if (!d02a_word("muyu-account", 1)) {
++		return 0;
++	}
++	return d02a_word("muyu-ro-root", 1) && d02a_word("native-ufs-root", 0) && d02a_word("data-persist", 0) ? 1 : -1;
++}
++
++static uint32_t
++d02a_u32(const uint8_t *p)
++{
++	uint32_t v;
++	memcpy(&v, p, 4);
++	return v;
++}
++static uint64_t
++d02a_u64(const uint8_t *p)
++{
++	uint64_t v;
++	memcpy(&v, p, 8);
++	return v;
++}
++static int
++d02a_same(const uint8_t *a, const uint8_t *b)
++{
++	unsigned d = 0;
++	for (unsigned i = 0; i < 32; i++) {
++		d |= a[i] ^ b[i];
++	}
++	return d == 0;
++}
++static int
++d02a_zero(const uint8_t *p, uint64_t n)
++{
++	for (uint64_t i = 0; i < n; i++) {
++		if (p[i]) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++/* The packed list in the GPU addon ("NGPUADD2", scripts/make-gpu-addon.py). 1: found once, 0: not there, -1: the addon is broken. */
++static int
++d02a_find(const uint8_t *addon, uint64_t bytes, const uint8_t **packed, uint64_t *packed_size, uint64_t *size)
++{
++	int found = 0;
++	uint64_t at = 24;
++	*packed = 0;
++	*packed_size = *size = 0;
++	if (!addon || bytes < 24 || memcmp(addon, "NGPUADD2", 8) || d02a_u64(addon + 16) != bytes) {
++		return -1;
++	}
++	const uint32_t count = d02a_u32(addon + 8);
++	if (!count || count > 4096) {
++		return -1;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		if (bytes - at < 24) {
++			return -1;
++		}
++		const uint64_t name = d02a_u32(addon + at), raw = d02a_u64(addon + at + 8), pack = d02a_u64(addon + at + 16);
++		at += 24;
++		const uint64_t name_padded = (name + 7) & ~7ULL;
++		if (name < 2 || name > 160 || bytes - at < name_padded || addon[at + name - 1] || !pack || pack > INT32_MAX ||
++		    bytes - at - name_padded < ((pack + 7) & ~7ULL)) {
++			return -1;
++		}
++		if (name == sizeof(D02A_NAME) && !memcmp(addon + at, D02A_NAME, sizeof(D02A_NAME))) {
++			if (found || raw < 56 || raw > D02A_TOTAL) {
++				return -1;
++			}
++			found = 1;
++			*packed = addon + at + name_padded;
++			*packed_size = pack;
++			*size = raw;
++		}
++		at += name_padded + ((pack + 7) & ~7ULL);
++	}
++	return at == bytes ? found : -1;
++}
++
++static int
++d02a_under(const char *path, const char *root)
++{
++	const size_t n = strlen(root);
++	return !strncmp(path, root, n) && path[n];
++}
++static int
++d02a_allowed(const char *path)
++{
++	static const char *const roots[] = {"/Users/muyu/", "/private/var/db/", "/private/etc/", "/Library/Preferences/"};
++	if (path[0] != '/') {
++		return 0;
++	}
++	for (const char *p = path; *p; p++) {
++		if (*p < 0x20 || *p > 0x7e) {
++			return 0;
++		}
++		/* No empty part, no "." and nothing that holds "..", no slash at the end. */
++		if (p[0] == '.' && p[1] == '.') {
++			return 0;
++		}
++		if (p[0] == '/' && (!p[1] || p[1] == '/' || (p[1] == '.' && (!p[2] || p[2] == '/')))) {
++			return 0;
++		}
++	}
++	if (!strcmp(path, "/Users/muyu")) {
++		return 1;
++	}
++	for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
++		if (d02a_under(path, roots[i])) {
++			return 1;
++		}
++	}
++	return 0;
++}
++static enum d02a_why
++d02a_rules(const struct d02a_item *x)
++{
++	static const char groups[] = "/private/var/db/dslocal/nodes/Default/groups/";
++	const char *const p = x->path;
++	if (x->kind < D02A_DIR || x->kind > D02A_LINK || x->flag > D02A_KEEP || !x->mode || (x->mode & ~0777u) ||
++	    !((x->uid == 0 && x->gid == 0) || (x->uid == 501 && x->gid == 20)) || (x->kind == D02A_DIR && x->bytes)) {
++		return D02A_RULE;
++	}
++	if (x->kind == D02A_LINK && (!x->bytes || x->bytes >= D02A_PATH || x->data[0] != '/' || strnlen((const char *)x->data, x->bytes) != x->bytes)) {
++		return D02A_RULE;
++	}
++	if (x->flag == D02A_REPLACE) {
++		const int group = d02a_under(p, groups) && (!strcmp(p + sizeof(groups) - 1, "admin.plist") || !strcmp(p + sizeof(groups) - 1, "staff.plist"));
++		if (!(group && x->kind == D02A_FILE) && !(x->kind == D02A_LINK && !strcmp(p, "/private/etc/localtime"))) {
++			return D02A_RULE;
++		}
++	} else if (!d02a_zero(x->old, 32)) {
++		return D02A_RULE;
++	}
++	if (x->flag == D02A_KEEP && (x->kind != D02A_FILE || x->bytes || strcmp(p, "/private/var/db/.AppleSetupDone"))) {
++		return D02A_RULE;
++	}
++	return D02A_OK;
++}
++
++/* The whole list, before anything on the volume is looked at. */
++static void
++d02a_parse(struct d02a_work *w, struct d02a_result *r, const uint8_t *list, uint64_t bytes)
++{
++	uint8_t sum[32];
++	r->why = D02A_FORMAT;
++	if (!list || bytes < 56 || bytes > D02A_TOTAL || memcmp(list, "D02ACCT1", 8) || d02a_u32(list + 12) || d02a_u64(list + 16) != bytes) {
++		return;
++	}
++	const uint32_t count = d02a_u32(list + 8);
++	const uint64_t end = bytes - 32;
++	if (!count || count > D02A_ENTRIES) {
++		return;
++	}
++	d02a_sha(list, end, sum);
++	if (!d02a_same(sum, list + end)) {
++		r->why = D02A_SUM;
++		return;
++	}
++	uint64_t at = 24;
++	uint32_t replaced = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		struct d02a_item *const x = &w->item[i];
++		r->at = i + 1;
++		r->why = D02A_FORMAT;
++		if (end - at < 96) {
++			return;
++		}
++		const uint8_t *const h = list + at;
++		x->kind = d02a_u32(h);
++		x->flag = d02a_u32(h + 4);
++		x->mode = d02a_u32(h + 8);
++		x->uid = d02a_u32(h + 12);
++		x->gid = d02a_u32(h + 16);
++		const uint32_t name = d02a_u32(h + 20);
++		x->bytes = d02a_u32(h + 24);
++		x->sum = h + 32;
++		x->old = h + 64;
++		at += 96;
++		if (d02a_u32(h + 28) || name < 2 || name > D02A_PATH || x->bytes > D02A_DATA) {
++			return;
++		}
++		const uint64_t name_padded = (name + 7) & ~7ULL, data_padded = (x->bytes + 7) & ~7ULL;
++		if (end - at < name_padded + data_padded) {
++			return;
++		}
++		x->path = (const char *)(list + at);
++		x->data = list + at + name_padded;
++		if (strnlen(x->path, name) != name - 1 || !d02a_zero(list + at + name, name_padded - name) ||
++		    !d02a_zero(x->data + x->bytes, data_padded - x->bytes)) {
++			return;
++		}
++		at += name_padded + data_padded;
++		if (!d02a_allowed(x->path)) {
++			r->why = D02A_PLACE;
++			return;
++		}
++		if ((r->why = d02a_rules(x))) {
++			return;
++		}
++		for (uint32_t k = 0; k < i; k++) {
++			if (!strcmp(w->item[k].path, x->path)) {
++				r->why = D02A_RULE;
++				return;
++			}
++		}
++		if (x->flag == D02A_REPLACE && ++replaced > D02A_REPLACED) {
++			r->why = D02A_RULE;
++			return;
++		}
++		d02a_sha(x->data, x->bytes, sum);
++		if (!d02a_same(sum, x->sum)) {
++			r->why = D02A_SUM;
++			return;
++		}
++	}
++	r->at = 0;
++	if (at != end) {
++		r->why = D02A_FORMAT;
++		return;
++	}
++	r->count = count;
++	r->why = D02A_OK;
++}
++
++/* Is the entry on the volume this one? sum: of the contents or of the link's words. They are left in `to`. */
++static enum d02a_why
++d02a_check(void *env, const struct d02a_item *x, const uint8_t *sum, int length, uint8_t *to, uint32_t *got, int *error)
++{
++	uint8_t have[32];
++	const struct d02a_entry m = d02a_look(env, x->path);
++	*got = 0;
++	if (m.error) {
++		*error = m.error;
++		return D02A_MISSING;
++	}
++	if (!m.ram) {
++		return D02A_NOTRAM;
++	}
++	if (m.kind != x->kind || m.uid != x->uid || m.gid != x->gid) {
++		return D02A_DIFFERENT;
++	}
++	if (x->kind != D02A_LINK && m.mode != x->mode) {        /* a link's own rights mean nothing */
++		return D02A_DIFFERENT;
++	}
++	if (x->kind == D02A_DIR) {
++		return D02A_OK;
++	}
++	if (x->kind == D02A_FILE && (m.size > D02A_DATA || (length && m.size != x->bytes))) {   /* APFS counts a link's closing zero too */
++		return D02A_DIFFERENT;
++	}
++	if ((*error = d02a_read(env, x, m.size, to, D02A_DATA, got))) {
++		return D02A_MISSING;
++	}
++	d02a_sha(to, *got, have);
++	return d02a_same(have, sum) ? D02A_OK : D02A_DIFFERENT;
++}
++
++/* The folder above a new entry: a real folder on Data, or one that an earlier entry makes. */
++static enum d02a_why
++d02a_above(void *env, const struct d02a_work *w, uint32_t i, int *error)
++{
++	char up[D02A_PATH];
++	strlcpy(up, w->item[i].path, sizeof(up));
++	size_t n = strlen(up);
++	while (n && up[n] != '/') {
++		n--;
++	}
++	up[n] = 0;
++	for (uint32_t k = 0; k < i; k++) {
++		if (w->item[k].kind == D02A_DIR && !strcmp(w->item[k].path, up)) {
++			return D02A_OK;
++		}
++	}
++	const struct d02a_entry m = d02a_look(env, up);
++	if (m.error || m.kind != D02A_DIR) {
++		*error = m.error;
++		return D02A_MISSING;
++	}
++	return m.ram ? D02A_OK : D02A_NOTRAM;
++}
++
++/* Takes away what was made, the last one first, and puts back what was replaced. 1: everything is as before. */
++static int
++d02a_undo(void *env, struct d02a_work *w, uint32_t count)
++{
++	int clean = 1;
++	uint32_t slot = 0, got = 0;
++	int error = 0;
++	for (uint32_t i = 0; i < count; i++) {
++		slot += w->item[i].flag == D02A_REPLACE;
++	}
++	for (uint32_t i = count; i-- > 0;) {
++		const struct d02a_item *const x = &w->item[i];
++		slot -= x->flag == D02A_REPLACE;
++		if (!w->made[i]) {
++			continue;
++		}
++		if (x->flag == D02A_REPLACE) {
++			struct d02a_item before = *x;
++			before.data = w->space->old[slot];
++			before.bytes = w->old_bytes[slot];
++			if (d02a_make(env, &before) || d02a_check(env, &before, x->old, 1, w->space->buffer, &got, &error)) {
++				clean = 0;
++			}
++			continue;
++		}
++		(void)d02a_remove(env, x);
++		if (d02a_look(env, x->path).error != ENOENT) {
++			clean = 0;
++		}
++	}
++	return clean;
++}
++
++static void
++d02a_run(void *env, struct d02a_work *w, struct d02a_result *r, const uint8_t *list, uint64_t bytes)
++{
++	uint32_t slot = 0, got = 0;
++	memset(r, 0, sizeof(*r));
++	r->undone = 1;
++	d02a_parse(w, r, list, bytes);
++	if (r->why) {
++		return;
++	}
++	/* Look at everything, change nothing. */
++	for (uint32_t i = 0; i < r->count; i++) {
++		const struct d02a_item *const x = &w->item[i];
++		r->at = i + 1;
++		if (x->flag == D02A_REPLACE) {
++			if ((r->why = d02a_check(env, x, x->old, 0, w->space->old[slot], &got, &r->error))) {
++				return;
++			}
++			w->old_bytes[slot++] = got;
++			continue;
++		}
++		if ((r->why = d02a_above(env, w, i, &r->error))) {
++			return;
++		}
++		const struct d02a_entry m = d02a_look(env, x->path);
++		if (!m.error && x->flag != D02A_KEEP) {
++			r->why = D02A_THERE;
++			return;
++		}
++		if (m.error && m.error != ENOENT) {
++			r->error = m.error;
++			r->why = D02A_MISSING;
++			return;
++		}
++	}
++	r->at = 0;
++	if (d02a_late(env)) {                           /* the last look before the first change */
++		r->why = D02A_LATE;
++		return;
++	}
++	for (uint32_t i = 0; i < r->count && !r->why; i++) {
++		const struct d02a_item *const x = &w->item[i];
++		r->at = i + 1;
++		if (x->flag == D02A_KEEP && !d02a_look(env, x->path).error) {
++			r->skipped++;                   /* somebody else's mark stays as it is */
++			continue;
++		}
++		w->made[i] = 1;
++		if ((r->error = d02a_make(env, x))) {
++			r->why = D02A_MAKE;
++		} else if (d02a_check(env, x, x->sum, 1, w->space->buffer, &got, &r->error)) {
++			r->why = D02A_BACK;
++		} else {
++			r->placed++;
++		}
++	}
++	if (r->why) {
++		r->undone = d02a_undo(env, w, r->count);
++		r->placed = 0;
++		return;
++	}
++	r->at = 0;
++}
++#endif
+diff --git a/bsd/kern/d02_account_kernel.h b/bsd/kern/d02_account_kernel.h
+new file mode 100644
+index 0000000..ec1bcb7
+--- /dev/null
++++ b/bsd/kern/d02_account_kernel.h
+@@ -0,0 +1,377 @@
++// SPDX-License-Identifier: APSL-2.0
++/*
++ * F30: d02_account.h in the kernel. Included once by kern_exec.c, right before native_owner_macos_data_prepare(), which calls
++ * d02_account_prepare() when Data is mounted, its firmlinks are set and the GPU addon is written, and before launchd is loaded.
++ * It runs on that one thread. Never fatal: whatever goes wrong, the boot goes on without the account.
++ * Only the memory overlay is written (D02Root.cpp keeps every write in memory). No system file, no signature check is touched.
++ */
++#include "d02_account.h"
++
++extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++
++/* A link at the end is looked at itself, one on the way is an error. vn_open() refuses O_NOFOLLOW beside this, so never pass that too. */
++#define D02A_NO_LINKS (VNODE_LOOKUP_NOFOLLOW | VNODE_LOOKUP_NOFOLLOW_ANY)
++
++struct d02a_kernel {
++	proc_t p;
++	user_addr_t scratch;
++	mount_t data;                           /* the mounted Data volume */
++	vfs_context_t ctx;
++};
++
++static void
++d02a_sha(const uint8_t *data, uint64_t bytes, uint8_t out[32])
++{
++	SHA256_CTX s;
++	SHA256_Init(&s);
++	SHA256_Update(&s, data, (size_t)bytes);
++	SHA256_Final(out, &s);
++}
++
++static struct d02a_entry
++d02a_look(void *env, const char *path)
++{
++	struct d02a_kernel *const k = env;
++	struct d02a_entry r = {0};
++	struct vnode_attr va;
++	vnode_t vp = NULLVP;
++
++	if ((r.error = vnode_lookup(path, D02A_NO_LINKS, &vp, k->ctx))) {
++		return r;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_gid);
++	VATTR_WANTED(&va, va_mode);
++	VATTR_WANTED(&va, va_data_size);
++	r.error = vnode_getattr(vp, &va, k->ctx);
++	if (!r.error && !(VATTR_IS_SUPPORTED(&va, va_uid) && VATTR_IS_SUPPORTED(&va, va_gid) && VATTR_IS_SUPPORTED(&va, va_mode) &&
++	    VATTR_IS_SUPPORTED(&va, va_data_size))) {
++		r.error = ENOTSUP;
++	}
++	if (!r.error) {
++		const enum vtype type = vnode_vtype(vp);
++		r.kind = type == VDIR ? D02A_DIR : type == VREG ? D02A_FILE : type == VLNK ? D02A_LINK : D02A_OTHER;
++		r.uid = va.va_uid;
++		r.gid = va.va_gid;
++		r.mode = va.va_mode & 07777;
++		r.size = va.va_data_size;
++		r.ram = vnode_mount(vp) == k->data && !vnode_vfsisrdonly(vp);
++	}
++	vnode_put(vp);
++	return r;
++}
++
++static int
++d02a_read(void *env, const struct d02a_item *x, uint64_t size, uint8_t *to, uint32_t room, uint32_t *got)
++{
++	struct d02a_kernel *const k = env;
++	vnode_t vp = NULLVP;
++	int error, left = 0;
++
++	*got = 0;
++	if (x->kind == D02A_LINK) {
++		error = vnode_lookup(x->path, D02A_NO_LINKS, &vp, k->ctx);
++		if (error) {
++			return error;
++		}
++		uio_t uio = vnode_vtype(vp) == VLNK ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++		if (!uio) {
++			vnode_put(vp);
++			return ENOMEM;
++		}
++		error = uio_addiov(uio, CAST_USER_ADDR_T(to), room);
++		if (!error) {
++			error = VNOP_READLINK(vp, uio, k->ctx);
++		}
++		if (!error) {
++			*got = room - (uint32_t)uio_resid(uio);
++		}
++		uio_free(uio);
++		vnode_put(vp);
++		return error;
++	}
++	if (size > room) {
++		return EFBIG;
++	}
++	error = vnode_open(x->path, FREAD, 0, D02A_NO_LINKS, &vp, k->ctx);
++	if (error) {
++		return error;
++	}
++	if (size) {
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)to, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(k->ctx), &left,
++		    vfs_context_proc(k->ctx));
++	}
++	const int closed = vnode_close(vp, FREAD, k->ctx);
++	if (!error) {
++		error = closed ? closed : left ? EIO : 0;
++	}
++	if (!error) {
++		*got = (uint32_t)size;
++	}
++	return error;
++}
++
++/*
++ * A new folder or link from inside the kernel: vnode_open() can only make files. These are mkdir1at() and symlinkat_internal() of
++ * vfs_syscalls.c with a path of the kernel, without what only a program's call needs. The checks for rights and of the policy modules
++ * stay as they are there. In use on the tablet since RUN 79.
++ */
++static void
++d02a_names(vnode_t vp, vnode_t dvp, struct nameidata *nd)
++{
++	int flags = 0;
++	if (vp->v_name == NULL) {
++		flags |= VNODE_UPDATE_NAME;
++	}
++	if (vp->v_parent == NULLVP) {
++		flags |= VNODE_UPDATE_PARENT;
++	}
++	if (flags) {
++		vnode_update_identity(vp, dvp, nd->ni_cnd.cn_nameptr, nd->ni_cnd.cn_namelen, nd->ni_cnd.cn_hash, flags);
++	}
++}
++static int
++d02a_make_node(const char *path, const char *to, uint32_t mode, vfs_context_t ctx)
++{
++	struct nameidata *nd = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	struct vnode_attr va;
++	vnode_t vp, dvp;
++	int error;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_type, to ? VLNK : VDIR);
++	VATTR_SET(&va, va_mode, (mode_t)(to ? 0755 : mode & ACCESSPERMS));
++	/* No NAMEI_COMPOUNDMKDIR: the lookup is always finished here, so vn_create() never asks to go on. */
++	NDINIT(nd, CREATE, to ? OP_SYMLINK : OP_MKDIR, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++	nd->ni_flag |= NAMEI_NOFOLLOW_ANY;
++	if (!to) {
++		nd->ni_cnd.cn_flags |= WILLBEDIR;
++	}
++	error = namei(nd);
++	if (error) {
++		kfree_type(struct nameidata, nd);
++		return error;
++	}
++	dvp = nd->ni_dvp;
++	vp = nd->ni_vp;
++	if (vp != NULL) {
++		error = EEXIST;
++	} else if (!to) {
++		error = vn_authorize_mkdir(dvp, &nd->ni_cnd, &va, ctx, NULL);
++		if (!error) {
++			error = vn_create(dvp, &vp, nd, &va, 0, 0, NULL, ctx);
++		}
++		if (!error) {
++			d02a_names(vp, dvp, nd);
++		}
++	} else {
++#if CONFIG_MACF
++		error = mac_vnode_check_create(ctx, dvp, &nd->ni_cnd, &va);
++#endif
++		if (!error) {
++			error = vnode_authorize(dvp, NULL, KAUTH_VNODE_ADD_FILE, ctx);
++		}
++		if (!error) {
++			error = vnode_authattr_new(dvp, &va, 0, ctx);
++		}
++		if (!error) {
++			error = VNOP_SYMLINK(dvp, &vp, &nd->ni_cnd, &va, __DECONST(char *, to), ctx);
++		}
++		if (!error && vp) {
++			error = vnode_setattr_fallback(vp, &va, ctx);
++		}
++#if CONFIG_MACF
++		if (!error && vp) {
++			error = vnode_label(vnode_mount(vp), dvp, vp, &nd->ni_cnd, VNODE_LABEL_CREATE, ctx);
++		}
++#endif
++		if (!error && vp) {
++			d02a_names(vp, dvp, nd);
++		}
++	}
++	nameidone(nd);
++	if (vp) {
++		vnode_put(vp);
++	}
++	vnode_put(dvp);
++	kfree_type(struct nameidata, nd);
++	return error;
++}
++
++static int
++d02a_make(void *env, const struct d02a_item *x)
++{
++	struct d02a_kernel *const k = env;
++	struct vnode_attr va;
++	vnode_t vp = NULLVP;
++	int error, left = 0;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_uid, x->uid);
++	VATTR_SET(&va, va_gid, x->gid);
++	VATTR_SET(&va, va_mode, (mode_t)x->mode);
++	if (x->kind == D02A_LINK) {
++		char to[D02A_PATH];
++		if (x->bytes >= sizeof(to)) {
++			return ENAMETOOLONG;
++		}
++		memcpy(to, x->data, x->bytes);
++		to[x->bytes] = 0;
++		if (x->flag == D02A_REPLACE) {
++			error = unlink1(k->ctx, NULLVP, CAST_USER_ADDR_T(x->path), UIO_SYSSPACE, 0);
++			if (error && error != ENOENT) {
++				return error;
++			}
++		}
++		return d02a_make_node(x->path, to, 0, k->ctx);
++	}
++	if (x->kind == D02A_DIR) {
++		error = d02a_make_node(x->path, NULL, x->mode, k->ctx);
++		if (!error) {
++			error = vnode_lookup(x->path, D02A_NO_LINKS, &vp, k->ctx);
++		}
++		if (!error) {
++			error = vnode_setattr(vp, &va, k->ctx);
++			vnode_put(vp);
++		}
++		return error;
++	}
++	/* A new file is closed for others until its owner and rights are set. */
++	const int flags = FWRITE | (x->flag == D02A_REPLACE ? 0 : O_CREAT | O_EXCL);
++	error = vnode_open(x->path, flags, 0600, D02A_NO_LINKS, &vp, k->ctx);
++	if (error) {
++		return error;
++	}
++	if (x->bytes) {
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)x->data, (int)x->bytes, 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
++		    vfs_context_ucred(k->ctx), &left, vfs_context_proc(k->ctx));
++		if (!error && left) {
++			error = EIO;
++		}
++	}
++	if (!error) {
++		VATTR_SET(&va, va_data_size, x->bytes);         /* what was there before may have been longer */
++		error = vnode_setattr(vp, &va, k->ctx);
++	}
++	const int closed = vnode_close(vp, FWRITE, k->ctx);
++	return error ? error : closed;
++}
++
++/* Only for what d02a_make() made in this boot. */
++static int
++d02a_remove(void *env, const struct d02a_item *x)
++{
++	struct d02a_kernel *const k = env;
++	if (x->kind != D02A_DIR) {
++		return unlink1(k->ctx, NULLVP, CAST_USER_ADDR_T(x->path), UIO_SYSSPACE, 0);
++	}
++	struct rmdir_args request = {.path = k->scratch + 0xc00};       /* the part of the page that native_gpu_addon_parents() uses */
++	int32_t result = 0;
++	const int error = copyout(x->path, k->scratch + 0xc00, strlen(x->path) + 1);
++	return error ? error : rmdir(k->p, &request, &result);
++}
++
++static bool
++d02a_named(int pid, const char *want)
++{
++	char name[40] = {0};
++	proc_t p = proc_find(pid);
++	if (!p) {
++		return false;
++	}
++	proc_rele(p);
++	proc_name(pid, name, sizeof(name));
++	return !strcmp(name, want);
++}
++static int
++d02a_late(void *env)
++{
++	struct d02a_kernel *const k = env;
++	if (proc_getpid(k->p) != 1 || d02a_named(1, "launchd")) {
++		return 1;
++	}
++	for (int pid = 2; pid < 1000; pid++) {
++		if (d02a_named(pid, "opendirectoryd")) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int
++d02a_word(const char *name, uint32_t want)
++{
++	uint32_t value = ~0u;
++	return PE_parse_boot_argn(name, &value, sizeof(value)) && value == want;
++}
++/* Data is the disk that D02Root.cpp publishes: native_ram_block_volume_seed() knows no other, and its writes stay in memory. */
++static bool
++d02a_ram(void)
++{
++#if defined(XNU_NATIVE_RAM_BLOCK) && XNU_NATIVE_RAM_BLOCK
++	DTEntry chosen;
++	void const *pool = NULL;
++	unsigned int pool_bytes = 0;
++	dev_t device = NODEV;
++	char path[64] = {0};
++	uint64_t base = 0, bytes = 0;
++	uint8_t digest[32];
++	return SecureDTLookupEntry(0, "/chosen", &chosen) == kSuccess &&
++	       SecureDTGetProperty(chosen, "d02-ram-overlay", &pool, &pool_bytes) == kSuccess && pool && pool_bytes == 64 &&
++	       native_owner_data_stage == 5 && !native_owner_data_readonly &&
++	       native_ram_block_volume_seed(XNU_OWNER_DATA_VOLUME_UUID, &device, path, sizeof(path), &base, &bytes, digest) &&
++	       device != NODEV && device == native_owner_data_device;
++#else
++	return false;
++#endif
++}
++
++static void
++d02_account_prepare(proc_t p, user_addr_t scratch, mount_t data)
++{
++	struct d02a_kernel k = {.p = p, .scratch = scratch, .data = data, .ctx = vfs_context_kernel()};
++	struct d02a_result r = {.undone = 1};
++	struct d02a_work *work = NULL;
++	const uint8_t *addon = NULL, *packed = NULL;
++	uint64_t addon_bytes = 0, packed_bytes = 0, bytes = 0;
++	uint8_t *list = NULL;
++
++	const int wanted = d02a_wanted();
++	if (!wanted) {
++		return;
++	}
++	if (wanted < 0) {
++		r.why = D02A_WORDS;
++	} else if (!data || !d02a_ram()) {
++		r.why = D02A_NOTRAM;
++	} else if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &addon_bytes) ||
++	    d02a_find(addon, addon_bytes, &packed, &packed_bytes, &bytes) != 1) {
++		r.why = D02A_FORMAT;
++	} else if (!(work = kalloc_type(struct d02a_work, Z_WAITOK | Z_ZERO)) ||
++	    !(work->space = kalloc_data(sizeof(*work->space), Z_WAITOK | Z_ZERO)) || !(list = kalloc_data(bytes, Z_WAITOK | Z_ZERO))) {
++		r.why = D02A_MEMORY;
++	} else if ((r.error = native_gpu_addon_inflate(packed, packed_bytes, list, bytes))) {
++		r.why = D02A_FORMAT;
++	} else {
++		d02a_run(&k, work, &r, list, bytes);
++	}
++	/* The result only. No path, no contents. */
++	if (r.why) {
++		printf("D02 account refused item=%u why=%u error=%d undo=%s\n", r.at, r.why, r.error, r.undone ? "clean" : "INCOMPLETE");
++	} else {
++		printf("D02 account placed=%u of %u skipped=%u\n", r.placed, r.count, r.skipped);
++	}
++	if (list) {
++		bzero(list, bytes);
++		kfree_data(list, bytes);
++	}
++	if (work) {
++		if (work->space) {
++			bzero(work->space, sizeof(*work->space));
++			kfree_data(work->space, sizeof(*work->space));
++		}
++		bzero(work, sizeof(*work));
++		kfree_type(struct d02a_work, work);
++	}
++}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 6d95554..6bcc7c4 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8650,6 +8650,12 @@
+ 		at += 24;
+ 		const char *name = (const char *)(addon + at);
+ 		at += (name_bytes + 7) & ~7ULL;
++		if (!strcmp(name, "account/list")) {
++			/* Not a file of the addon: d02_account_prepare() reads it. Never written out, whatever the boot words say. */
++			native_gpu_addon_same++;
++			at += (packed + 7) & ~7ULL;
++			continue;
++		}
+ #if XNU_TARGET_OS_OSX
+ 		/* macOS: GPUBundles/ files go to the Data volume's /Library/GPUBundles, where IOGPU looks for <MetalPluginName>.bundle,
+ 		 * protected as kmutil installs them (native_gpu_bundle_protect); Library/ files to the same volume's /Library (the audio
+@@ -9699,6 +9705,8 @@
+ 	printf("owner Data: GPU addon memory release %d\n", native_gpu_addon_released);
+ }
+ 
++#include "d02_account_kernel.h"
++
+ static int
+ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -9771,6 +9779,7 @@
+ 	if (!error) native_owner_macos_gpu_addon(p, scratch);
+ 	if (!error) native_owner_macos_addon_sbin(p, scratch);
+ 	if (!error) native_owner_macos_boot_shims(p, scratch);
++	if (!error) d02_account_prepare(p, scratch, vnode_mount(data_root));
+ 	if (!error) native_gpu_addon_release();
+ done:
+ 	if (data_root) vnode_put(data_root);

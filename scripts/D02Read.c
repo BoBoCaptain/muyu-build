@@ -6,6 +6,8 @@ static unsigned char handles[9];
 static D02Port port;
 static int state; /* 0 cold, -2 boot only, 1 ready, -1 quarantined */
 static unsigned busy;
+static unsigned max_pages=1;
+unsigned d02_ufs_pages(void){return __atomic_load_n(&max_pages,__ATOMIC_RELAXED);}
 static int take(void){return !__atomic_exchange_n(&busy,1,__ATOMIC_ACQUIRE);}
 static int done(int rc){__atomic_store_n(&busy,0,__ATOMIC_RELEASE);return rc;}
 extern void IOLog(const char *, ...);
@@ -49,7 +51,7 @@ static int report(const char *stage,unsigned win,uint32_t lba,const uint8_t *s){
     return -1;
 }
 /* Both callers finish their own fixed descriptor checks before ringing. */
-static int complete(uint32_t limit){
+static int complete(uint32_t limit,unsigned bytes){
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     hc_store(port.hc+0x20/4,1); /* W1C only UTRCS, preserve fatal bits */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -63,7 +65,7 @@ static int complete(uint32_t limit){
         if(!(db&1)){
             port.acquire(port.dma,64);
             if((((volatile uint32_t*)port.dma)[2]&255U)!=15){
-                port.acquire(port.dma,12288);
+                port.acquire(port.dma,bytes);
                 return 0;
             }
         }
@@ -94,7 +96,7 @@ static int boot_cmd(enum boot_op op){
        t[4]!=(uint32_t)a || t[5]!=(uint32_t)(a>>32) || t[6]!=0x00800080 || t[7]!=0x01000000)
         return report("wake-desc",9,0,NULL);
     for(unsigned j=0;j<32;j++)if(u[j]!=req[j])return report("wake-UPIU",9,0,NULL);
-    int rc=complete(op==B_ACTIVE?500000:200000);
+    int rc=complete(op==B_ACTIVE?500000:200000,D02_SMALL);
     if(rc)return report(rc==-2?"wake-fatal":"wake-timeout",9,0,NULL);
     unsigned len=((unsigned)s[10]<<8)|s[11];
     if(!idle(&port) || (t[2]&255) || s[0]!=(op==B_NOP?0x20:op==B_POWER?0x36:0x21) ||
@@ -139,8 +141,9 @@ static int wake_once(void){
 int d02_ufs_bind(const D02Port *p,const D02Range *r,unsigned count,uint64_t limit){
     if(!take())return -1;
     if(state || !p || !r || count!=9 || !limit || limit>0x100000000ULL ||
-       !p->hc || ((uintptr_t)p->hc&3) || (uintptr_t)p->dma>UINTPTR_MAX-12288 || !p->dma || !p->iova || (p->iova&4095) || ((uintptr_t)p->dma&4095) ||
-       p->iova>UINT64_MAX-12288 || !p->now_us || !p->publish || !p->acquire)return done(-1);
+       (p->dma_bytes!=D02_SMALL && p->dma_bytes!=D02_LARGE) ||
+       !p->hc || ((uintptr_t)p->hc&3) || (uintptr_t)p->dma>UINTPTR_MAX-p->dma_bytes || !p->dma || !p->iova || (p->iova&4095) || ((uintptr_t)p->dma&4095) ||
+       p->iova>UINT64_MAX-p->dma_bytes || !p->now_us || !p->publish || !p->acquire)return done(-1);
     for(unsigned i=0;i<9;++i)ranges[i]=r[i];
     r=ranges;
     for(unsigned i=0;i<9;++i){
@@ -154,6 +157,8 @@ int d02_ufs_bind(const D02Port *p,const D02Range *r,unsigned count,uint64_t limi
     if(!idle_check(p,1))return done(-1);
     port=*p;state=-2;
     if(wake_once()){state=-1;return done(-1);}
+    __atomic_store_n(&max_pages,p->dma_bytes==D02_LARGE?32u:1u,__ATOMIC_RELAXED);
+    IOLog("D02 READ10 maxKiB=%u\n",d02_ufs_pages()*4);
     state=1;return done(0);
 }
 int d02_ufs_window(unsigned i,void **ctx,uint64_t *size){
@@ -164,30 +169,50 @@ int d02_ufs_window(unsigned i,void **ctx,uint64_t *size){
     *ctx=&handles[i];*size=ranges[i].bytes;
     return done(0);
 }
-static int fetch(unsigned win,uint32_t lba){
-    uint32_t *t=port.dma;
-    uint8_t *u=(uint8_t *)t+4096;
-    uint32_t *pr=t+1280;
+/* 0 success, 1 completed batch rejected by device, -1 quarantine.
+ * The caller supplies a range-relative page number, never an absolute LBA. */
+static int fetch(unsigned win,uint64_t page,unsigned blocks){
+    if(state!=1 || win>=9 || !blocks || blocks>32 || blocks>d02_ufs_pages())return -1;
+    const D02Range *w=&ranges[win];
+    uint64_t count=w->bytes>>12;
+    if(page>=count || blocks>count-page || w->first_lba>UINT64_C(0x100000000)-page-blocks)return -1;
+    uint32_t lba=(uint32_t)(w->first_lba+page);
+    unsigned bytes=blocks*4096,span=8192+bytes;
+    if(span>port.dma_bytes)return -1;
+    uint32_t *t=port.dma,*pr=t+1280;
+    uint8_t *u=(uint8_t*)t+4096;
     uint64_t addr=port.iova+4096;
     if(!idle(&port))return report("read-idle",win,lba,NULL);
-    for(unsigned i=0;i<3072;++i)t[i]=0;
-    t[0]=0x14000000; t[2]=15;
+    for(unsigned i=0;i<span/4;i++)t[i]=0;
+    t[0]=0x14000000;t[2]=15;
     t[4]=(uint32_t)addr;t[5]=(uint32_t)(addr>>32);
-    t[6]=(128U<<16)|128; t[7]=(256U<<16)|1;
-    addr+=4096;
-    pr[0]=(uint32_t)addr;pr[1]=(uint32_t)(addr>>32);pr[3]=4095;
-    d02_read_upiu(u,0,lba,0);
-    port.publish(t,12288);
+    t[6]=0x00800080;t[7]=0x01000000U|blocks;
+    for(unsigned k=0;k<blocks;k++){
+        uint64_t pa=addr+4096+(uint64_t)k*4096;
+        pr[4*k]=(uint32_t)pa;pr[4*k+1]=(uint32_t)(pa>>32);pr[4*k+3]=4095;
+    }
+    d02_read_upiu(u,0,lba,0,blocks);
+    port.publish(t,span);
     if(!idle(&port) || t[0]!=0x14000000 || t[1] || t[2]!=15 || t[3] ||
-       t[4]!=(uint32_t)(addr-4096) || t[5]!=(uint32_t)((addr-4096)>>32) ||
-       t[6]!=0x00800080U || t[7]!=0x01000001U ||
-       pr[0]!=(uint32_t)addr || pr[1]!=(uint32_t)(addr>>32) || pr[2] || pr[3]!=4095 ||
-       !d02_submit_ok(u,32,(t[0]>>25)&3,pr[3]+1,0,lba,0))return report("read-desc",win,lba,NULL);
-    int rc=complete(1000000);
+       t[4]!=(uint32_t)addr || t[5]!=(uint32_t)(addr>>32) ||
+       t[6]!=0x00800080U || t[7]!=(0x01000000U|blocks) ||
+       !d02_submit_ok(u,32,(t[0]>>25)&3,bytes,0,lba,0))return report("read-desc",win,lba,NULL);
+    for(unsigned k=0;k<blocks;k++){
+        const uint32_t *e=pr+4*k;
+        if((((uint64_t)e[1]<<32)|e[0])!=port.iova+8192+4096*k || e[2] || e[3]!=4095)
+            return report("read-prdt",win,lba,NULL);
+    }
+    int rc=complete(1000000,span);
     if(rc)return report(rc==-2?"read-fatal":"read-timeout",win,lba,NULL);
     uint8_t *s=u+512;
-    if(!idle(&port) || (t[2]&255) || s[0]!=0x21 || s[1] || s[2] || s[3] ||
-       s[6] || s[7] || s[8] || s[10] || s[11] || s[12] || s[13] || s[14] || s[15])return report("read-rsp",win,lba,s);
+    if(!idle(&port) || (t[2]&255)==15)return report("read-unsafe",win,lba,s);
+    if((t[2]&255) || s[0]!=0x21 || s[1] || s[2] || s[3] ||
+       s[6] || s[7] || s[8] || s[10] || s[11] || s[12] || s[13] || s[14] || s[15]){
+        report("read-rsp",win,lba,s);
+        return blocks>1?1:-1;
+    }
+    static unsigned first;
+    if(blocks>1 && !first){first=1;IOLog("D02 READ10 batch OK win=%u PRDT=%u\n",win,blocks);}
     return 0;
 }
 int d02_ufs_read(void *ctx,uint64_t off,size_t len,void *dst){
@@ -198,14 +223,21 @@ int d02_ufs_read(void *ctx,uint64_t off,size_t len,void *dst){
         IOLog("D02 read rejected win=%u state/range (no IO)\n",i);return done(-1);
     }
     uintptr_t out=(uintptr_t)dst,area=(uintptr_t)port.dma;
-    if(len>UINTPTR_MAX-out || (out<area+12288 && area<out+len)){
+    if(len>UINTPTR_MAX-out || (out<area+port.dma_bytes && area<out+len)){
         IOLog("D02 read rejected win=%u destination (no IO)\n",i);return done(-1);
     }
     uint8_t *d=(uint8_t *)dst;
     while(len){
-        size_t s=off&4095,n=4096-s;
+        size_t s=off&4095,n=d02_ufs_pages()*4096-s;
         if(n>len)n=len;
-        if(fetch(i,(uint32_t)(ranges[i].first_lba+(off>>12)))){state=-1;return done(-2);}
+        unsigned blocks=(unsigned)((s+n+4095)>>12);
+        int rc=fetch(i,off>>12,blocks);
+        if(rc==1){
+            __atomic_store_n(&max_pages,1u,__ATOMIC_RELAXED);
+            IOLog("D02 READ10 fallback=4KiB win=%u blocks=%u\n",i,blocks);
+            continue; /* same offset, discard every byte of the failed batch */
+        }
+        if(rc){state=-1;return done(-2);}
         for(size_t j=0;j<n;++j)d[j]=((uint8_t *)port.dma)[8192+s+j];
         d+=n;off+=n;len-=n;
     }

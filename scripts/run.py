@@ -294,6 +294,13 @@ def integrate(core,board):
     series=(board/'patches/xnu/series').read_text('utf8').splitlines()
     early='../xnu-12377/j-d02-early-log.patch'
     check(series.count(early)==1 and series.index(early)==series.index('../xnu-12377/j-d02-usb-panic.patch')+1)
+    account='../xnu-12377/d02-account.patch'
+    series_path=board/'patches/xnu/series'
+    dst=board/'patches/xnu-12377/d02-account.patch'
+    check(series[-1]==early and account not in series and not dst.exists() and not dst.is_symlink())
+    shutil.copyfile(scripts/'d02-account.patch',dst)
+    series_path.write_text('\n'.join(series+[account])+'\n',encoding='utf8')
+    print('F30 account patch staged after USB, no account data',flush=True)
     check('d02_usb_log_char(c);' in (board/'patches/xnu'/early).read_text('utf8'))
     check('d02_usb_armed();' in (board/'drivers/ArmCpu/D02Runtime.inc').read_text('utf8'))
     # The non-bootable RELEASE layout reference links ArmCpu but omits source storage.
@@ -485,6 +492,12 @@ def build(work,env,variant):
     if failures:
         print('failed steps:',', '.join(failures),flush=True)
     check(not failures and 'UKE_OUT_DIR' in env)
+    if variant=='d02':
+        import json
+        patches=json.loads((Path(env['UKE_OUT_DIR'])/'xnu-inputs.json').read_text())['patches']
+        entries=[x for x in patches if Path(x['path']).name=='d02-account.patch']
+        check(len(entries)==1 and entries[0]==patches[-1] and entries[0]['sha256']==digest(ROOT/'scripts/d02-account.patch'))
+        print('F30 account patch verified last',flush=True)
     kernel=Path(env['UKE_OUT_DIR'])/'kernel/kernel.macho'
     check(kernel.resolve().is_relative_to(core.resolve()) and not kernel.is_symlink())
     import struct

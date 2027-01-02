@@ -285,7 +285,7 @@ diff --git a/package/D02Root.cpp b/package/D02Root.cpp
 new file mode 100644
 --- /dev/null
 +++ b/package/D02Root.cpp
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,332 @@
 +// SPDX-License-Identifier: MIT
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IODeviceTreeSupport.h>
@@ -386,13 +386,21 @@ new file mode 100644
 +        }
 +        uuid[k]=0;return true;
 +    }
-+    bool get(Q i,B *out){
-+        if(i>=raw.size/P)return false;
++    bool get(Q i,B *out,U pages){
++        if(!pages || pages>32 || i>=raw.size/P || pages>raw.size/P-i ||
++           (i%128)+pages>128)return false;
 +        const Q j=i/128;
 +        if(tag!=j+1){tag=0;if(!table.read(j*P,P,leaf))return false;}
 +        if(!matchHash(leaf,P,tree+32*j)){tag=0;return false;}
 +        tag=j+1;
-+        return raw.read(i*P,P,out) && matchHash(out,P,leaf+32*(i%128));
++        if(!raw.read(i*P,pages*P,out))return false;
++        for(U k=0;k<pages;k++){
++            if(!matchHash(out+k*P,P,leaf+32*((i+k)%128))){
++                IOLog("D02 READ10 page hash FAIL index=%u blocks=%u\n",k,pages);
++                return false;
++            }
++        }
++        return true;
 +    }
 +};
 +static B *mapping(Q pa,Q n,bool ro){
@@ -451,7 +459,8 @@ new file mode 100644
 +        return p?p+x.offset:nullptr;
 +    }
 +    bool permit(Q i){return i<mainN/8 && (bits[i/8]&(1u<<(i%8)));}
-+    bool verified(U id,Q i){return images[id].get(i,buf);}
++    U readPages()const{return d02_ufs_pages();}
++    bool verified(U id,Q i,U pages=1){return images[id].get(i,buf,pages);}
 +    bool send(Q at,const B *p,Q n){return client && client->writeBytes(at,p,n)==n;}
 +    bool recv(Q at,B *p,Q n){
 +        if(initial){if(at || n!=P)return false;memcpy(p,initial,P);return true;}
@@ -462,7 +471,7 @@ new file mode 100644
 +        Window snap{};
 +        if(d02_ufs_window(8,&snap.ctx,&snap.size) || !snap.ctx || snap.size<12288 || snap.size>(1ULL<<24) || snap.size%P)return false;
 +        B *p=allocate(snap.size);if(!p)return false;
-+        for(Q j=0;j<snap.size;j+=P)if(!snap.read(j,P,p+j))return false;
++        if(!snap.read(0,snap.size,p))return false;
 +        vr_view v{};const B *b=p+P;
 +        if(vr_open_header(p,544,verified_root_key,32,&vr_xnu_crypto,&v)!=VR_OK ||
 +           v.generation!=32 || !matchHash(v.volume_uuid,16,target) || v.image_bytes!=snap.size-P ||
@@ -507,7 +516,9 @@ new file mode 100644
 +               word(buf+40)!=lengths[j]/P || (j==3 && memcmp(buf+72,body+88,16)))return reject("P12-NXSB",j);
 +            for(U i=0;i<j;i++)if(!strcmp(images[i].uuid,images[j].uuid))return reject("P13-duplicate",j);
 +        }
-+        IOFree(tmp,131072);
++        // Reuse the private table staging area under disk.lock. No cross-request cache.
++        if(readPages()>1){IOFree(buf,P);buf=tmp;}
++        else IOFree(tmp,131072);
 +        if(!checkpoint(n,bind+104))return reject("P14-preboot",0);
 +        if(!intact())return reject("P15-guard",0);
 +        return true;
@@ -611,7 +622,7 @@ diff --git a/package/D02Disk.h b/package/D02Disk.h
 new file mode 100644
 --- /dev/null
 +++ b/package/D02Disk.h
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,156 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include <stdint.h>
@@ -697,7 +708,17 @@ new file mode 100644
 +            if(id){
 +                if(id>used || id>limit || owner[id-1]!=key || !(base=port.pageAt(id-1))){dead=true;return Bad;}
 +                memcpy(port.buf,base,P);
-+            }else if(!port.verified(unit,i)){dead=true;return Bad;}
++            }else{
++                // Stay inside this request, this hash leaf and this run of base pages.
++                U pages=1;
++                if(!write){
++                    U capPages=port.readPages();
++                    while(pages<capPages && pages<32 && pages<=last-i &&
++                          (i%128)+pages<128 && (!writable || !map[key+pages]))++pages;
++                    n=pages*P-off;if(n>left)n=left;
++                }
++                if(!port.verified(unit,i,pages)){dead=true;return Bad;}
++            }
 +            if(write){
 +                if(!port.recv(done,port.buf+off,n))return Short;
 +                if(!base && !(base=port.pageAt(used))){dead=true;return Bad;}
@@ -775,12 +796,13 @@ diff --git a/package/D02Board.h b/package/D02Board.h
 new file mode 100644
 --- /dev/null
 +++ b/package/D02Board.h
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,88 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include <IOKit/IOBufferMemoryDescriptor.h>
 +#include <IOKit/IOPlatformExpert.h>
 +#include <kern/task.h>
++#include <pexpert/pexpert.h>
 +#include "D02Port.h"
 +#include "D02Smmu.h"
 +namespace d02 {
@@ -817,22 +839,30 @@ new file mode 100644
 +        hc=mmio(0x01d84000ULL,0x3000);
 +        smmu=mmio(0x15000000ULL,0xd0000);
 +        if(!hc || !smmu){IOLog("D02 port FAIL map hc=%u smmu=%u\n",unsigned(!!hc),unsigned(!!smmu));return false;}
-+        dma=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-+          IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryPhysicallyContiguous)|IOOptionBits(kIOMemoryMapperNone),12288,4096);
-+        if(!dma){IOLog("D02 port FAIL dma alloc=0\n");return false;}
-+        const auto rc=dma->prepare();
-+        if(rc!=kIOReturnSuccess){IOLog("D02 port FAIL dma prepare=%x\n",U(rc));return false;}
-+        IOByteCount count=0;
-+        auto *v=static_cast<U*>(dma->getBytesNoCopy());
-+        Q pa=dma->getPhysicalSegment(0,&count,kIOMemoryMapperNone);
-+        if(!v || !pa || (pa&4095) || ((uintptr_t)v&4095) || count<12288){
-+            IOLog("D02 port FAIL dma va=%u pa=%u unaligned=%u short=%u\n",
-+                  U(!!v),U(!!pa),U(((uintptr_t)v|pa)&4095),U(count<12288));return false;
++        unsigned on=1;
++        if(!PE_parse_boot_argn("muyu-ufs-batch",&on,sizeof(on)))on=1;
++        for(U bytes=on==1?D02_LARGE:D02_SMALL;;bytes=D02_SMALL){
++            dma=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++              IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryPhysicallyContiguous)|IOOptionBits(kIOMemoryMapperNone),bytes,4096);
++            if(dma){
++                if(dma->prepare()==kIOReturnSuccess){
++                    IOByteCount count=0;
++                    auto *v=static_cast<U*>(dma->getBytesNoCopy());
++                    Q pa=dma->getPhysicalSegment(0,&count,kIOMemoryMapperNone);
++                    if(v && pa && !(pa&4095) && !((uintptr_t)v&4095) && count>=bytes &&
++                       pa<=UINT64_MAX-bytes && (uintptr_t)v<=UINTPTR_MAX-bytes){
++                        p={hc,v,pa,publish,acquire,now,bytes};
++                        return true;
++                    }
++                    dma->complete();
++                }
++                dma->release();dma=nullptr; /* never submitted */
++            }
++            if(bytes==D02_SMALL){IOLog("D02 port FAIL dma\n");return false;}
++            IOLog("D02 READ10 fallback=4KiB dma\n");
 +        }
-+        p={hc,v,pa,publish,acquire,now};
-+        return true;
 +    }
-+    bool route(Q pa){
++    bool route(Q pa,U bytes){
 +        U off=0,value=0,firstOff=0,firstValue=0,attempt=0;
 +        auto read=[&](unsigned reg){
 +            if(reg==0x20 && ++attempt==2){firstOff=off;firstValue=value;}
@@ -840,7 +870,7 @@ new file mode 100644
 +        };
 +        auto write=[this](unsigned reg,U val){portStore(smmu+reg/4,val);fence();};
 +        IOLog("D02 port smmu-plan\n");
-+        const auto plan=planUfsSmmu(0x60,pa,12288,read,true);
++        const auto plan=planUfsSmmu(0x60,pa,bytes,read,true);
 +        if(plan.error){
 +            IOLog("D02 port FAIL smmu-plan %s first-last[%x]=%08x last[%x]=%08x\n",
 +                  plan.error,attempt>1?firstOff:off,attempt>1?firstValue:value,off,value);
@@ -859,7 +889,7 @@ diff --git a/package/D02Port.h b/package/D02Port.h
 new file mode 100644
 --- /dev/null
 +++ b/package/D02Port.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,72 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include "D02Read.h"
@@ -906,15 +936,19 @@ new file mode 100644
 +    step("idle");
 +    if(!(r(0x34)&1) || (r(0x30)&15)!=15 || r(0x58) || r(0x78) || (r(0x20)&0x71880U))return bad("idle");
 +    step("address-width");
-+    if(!(r(0)&(1U<<24)) && p.iova>0x100000000ULL-12288)return bad("address-width");
++    if(!(r(0)&(1U<<24)) && p.iova>0x100000000ULL-p.dma_bytes){
++        if(p.iova>0x100000000ULL-D02_SMALL)return bad("address-width");
++        p.dma_bytes=D02_SMALL;
++        IOLog("D02 READ10 fallback=4KiB address-width\n");
++    }
 +    step("dma-publish");
-+    memset(p.dma,0,12288);
-+    p.publish(p.dma,12288);
++    memset(p.dma,0,p.dma_bytes);
++    p.publish(p.dma,p.dma_bytes);
 +    step("disable-irq");hw.put(0x24,0);
 +    step("stop");hw.put(0x60,0);
 +    step("wait-stop");if(!wait(0x60,1,0))return bad("wait-stop");
 +    step("drain");if(r(0x58) || r(0x78))return bad("drain");
-+    step("route");if(!hw.route(p.iova))return fail("route",-1);
++    step("route");if(!hw.route(p.iova,p.dma_bytes))return fail("route",-1);
 +    step("base-low");hw.put(0x50,U(p.iova));
 +    step("base-high");hw.put(0x54,U(p.iova>>32));
 +    step("readback");
