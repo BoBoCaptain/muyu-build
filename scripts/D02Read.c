@@ -8,12 +8,27 @@ static int state; /* 0 cold, 1 ready, -1 quarantined */
 static unsigned busy;
 static int take(void){return !__atomic_exchange_n(&busy,1,__ATOMIC_ACQUIRE);}
 static int done(int rc){__atomic_store_n(&busy,0,__ATOMIC_RELEASE);return rc;}
-static int idle(const D02Port *p){
-    volatile uint32_t *h=p->hc;
-    return (h[0x34/4]&1) && (h[0x30/4]&3)==3 && (h[0x60/4]&1) &&
-        h[0x50/4]==(uint32_t)p->iova && h[0x54/4]==(uint32_t)(p->iova>>32) &&
-        !h[0x58/4] && !h[0x78/4] && !(h[0x20/4]&0x71880U);
+extern void IOLog(const char *, ...);
+static inline uint32_t hc_load(volatile uint32_t *a){
+    uint32_t v;
+    __asm__ volatile("ldr %w0,[%1]" : "=&r"(v) : "r"(a) : "memory");
+    return v;
 }
+static inline void hc_store(volatile uint32_t *a,uint32_t v){
+    __asm__ volatile("str %w0,[%1]" :: "r"(v),"r"(a) : "memory");
+}
+static int idle_check(const D02Port *p,int binding){
+    volatile uint32_t *h=p->hc;
+    uint32_t off,v;
+#define HC_READ(o) (off=(o),v=hc_load(h+off/4))
+    int ok=(HC_READ(0x34)&1) && (HC_READ(0x30)&3)==3 && (HC_READ(0x60)&1) &&
+        HC_READ(0x50)==(uint32_t)p->iova && HC_READ(0x54)==(uint32_t)(p->iova>>32) &&
+        !HC_READ(0x58) && !HC_READ(0x78) && !(HC_READ(0x20)&0x71880U);
+#undef HC_READ
+    if(!ok && binding)IOLog("D02 port FAIL bind-idle hc[%x]=%08x\n",off,v);
+    return ok;
+}
+static int idle(const D02Port *p){return idle_check(p,0);}
 int d02_ufs_bind(const D02Port *p,const D02Range *r,unsigned count,uint64_t limit){
     if(!take())return -1;
     if(state || !p || !r || count!=9 || !limit || limit>0x100000000ULL ||
@@ -29,7 +44,7 @@ int d02_ufs_bind(const D02Port *p,const D02Range *r,unsigned count,uint64_t limi
         for(unsigned j=0;j<i;++j)
             if(a<r[j].first_lba+(r[j].bytes>>12) && r[j].first_lba<a+n)return done(-1);
     }
-    if(!idle(p))return done(-1);
+    if(!idle_check(p,1))return done(-1);
     port=*p;state=1;return done(0);
 }
 int d02_ufs_window(unsigned i,void **ctx,uint64_t *size){
@@ -61,11 +76,11 @@ static int fetch(uint32_t lba){
        pr[0]!=(uint32_t)addr || pr[1]!=(uint32_t)(addr>>32) || pr[2] || pr[3]!=4095 ||
        !d02_submit_ok(u,32,(t[0]>>25)&3,pr[3]+1,0,lba,0))return -1;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    port.hc[0x58/4]=1;
+    hc_store(port.hc+0x58/4,1);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for(unsigned tries=0;;++tries){
         if(tries>=10000000 || port.now_us()-start>=1000000)return -1;
-        if(!(port.hc[0x58/4]&1))break;
+        if(!(hc_load(port.hc+0x58/4)&1))break;
     }
     port.acquire(t,12288);
     uint8_t *s=u+512;

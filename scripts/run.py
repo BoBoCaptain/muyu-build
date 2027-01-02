@@ -285,7 +285,7 @@ def integrate(core,board):
         check(not dst.exists() and not dst.is_symlink())
         shutil.copyfile(scripts/name,dst)
     offline(board)
-    for folder,source in ((core,'J-usb-core.patch'),(board,'J-usb-device.patch'),(board,'J26.patch')):
+    for folder,source in ((core,'J-usb-core.patch'),(board,'J-usb-device.patch'),(board,'J26.patch'),(board,'J28.patch')):
         print('BEGIN',source,flush=True)
         for flags in (['--check'],[]):
             subprocess.run(['git','-C',str(folder),'apply','--whitespace=nowarn',*flags,str(scripts/source)],check=True)

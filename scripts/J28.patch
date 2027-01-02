@@ -1,0 +1,165 @@
+diff --git a/package/JUsb.c b/package/JUsb.c
+--- a/package/JUsb.c
++++ b/package/JUsb.c
+@@ -38,6 +38,16 @@
+ struct msgbuf {int msg_magic, msg_size, msg_bufx, msg_bufr; char *msg_bufc;};       /* bsd/sys/msgbuf.h */
+ extern struct msgbuf *msgbufp;
+-#define UC_RAW_RD(w, off)    (*(volatile uint32_t *)(uc.win[w] + (off)))
+-#define UC_RAW_WR(w, off, v) (*(volatile uint32_t *)(uc.win[w] + (off)) = (v))
++static inline uint32_t j_load(vm_offset_t addr)
++{
++    uint32_t v;
++    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
++    return v;
++}
++static inline void j_store(vm_offset_t addr,uint32_t v)
++{
++    __asm__ volatile("str %w0, [%1]" :: "r"(v), "r"(addr) : "memory");
++}
++#define UC_RAW_RD(w,off) j_load(uc.win[w]+(off))
++#define UC_RAW_WR(w,off,v) j_store(uc.win[w]+(off),(v))
+ #endif
+ void d02_usb_start(void);
+@@ -1332,8 +1342,17 @@
+ 	    (unsigned long long)uc.src.lost, uc.win[UC_DWC] ? uc_rd(UC_DWC, DSTS) : 0);
+ }
++extern unsigned d02_guard_level(void);
++extern void IOSleep(unsigned);
++void d02_usb_before_ufs(void);
++static uint32_t j_wait_host;
++static uint64_t j_panic_at;
++static bool j_time_left(uint64_t end)
++{
++    return uc_now()<end && (!j_panic_at || d02_guard_level()!=0);
++}
+ static bool
+ uc_sent(uint64_t end)
+ {
+-	while (uc.ep[P_IN].busy && uc_now() < end && uc.configured && (uc.line_state & 1)) {
++	while (uc.ep[P_IN].busy && j_time_left(end) && uc.configured && (uc.line_state & 1)) {
+ 		(void)uc_round();
+ 		uc_wait(50);
+@@ -1344,5 +1363,5 @@
+ uc_flush(uint64_t end)
+ {
+-	while (uc_now() < end && uc.configured && (uc.line_state & 1) && uc.errors <= UC_ERRORS) {
++	while (j_time_left(end) && uc.configured && (uc.line_state & 1) && uc.errors <= UC_ERRORS) {
+ 		if (!uc.ep[P_IN].busy && !uc.hello && uc.src.sent >= uc.src.stable) {
+ 			return true;
+@@ -1370,17 +1389,25 @@
+ static bool j_finish(uint32_t kind)
+ {
+-    const uint64_t end=uc_now()+(kind==2?UC_PANIC_US:1000000u);
++    const bool wait=kind==2 && !j_open();
++    /* One panic budget includes enumeration, replay, ACK and close reserve. */
++    const uint64_t end=kind==2 ? j_panic_at+(wait?19950000ull:UC_PANIC_US) : uc_now()+1000000u;
+     bool complete=false;
+     uc.spin=1;
+     uc.panicked=1; /* bounded close, no kernel printing, no sleep */
+-    if(j_open() && uc_follow(true)){
++    if(wait){
++        (void)uc_follow(true);
++        while(j_time_left(end) && !j_open() && uc.errors<=UC_ERRORS && !uc.refused){
++            if(!uc_round())uc_wait(100);
++        }
++    }
++    if(j_open() && j_time_left(end) && uc_follow(true)){
+         /* The last in-flight L is still owned by the controller. Drain it before
+          * reusing its buffer. Every retry starts at the receiver's DTR edge. */
+-        while(uc_now()<end && j_open()){
+-            if(!uc_flush(end) || !uc_ready() || uc_now()>=end)break;
++        while(j_time_left(end) && j_open()){
++            if(!uc_flush(end) || !uc_ready() || !j_time_left(end))break;
+             uint32_t pass=uc.passes;
+             uint8_t *payload=uc.dma+IN_OFF+UC_HEAD;
+             uint32_t at=0;
+-            while(at<j_len && uc_now()<end && j_open() && pass==uc.passes){
++            while(at<j_len && j_time_left(end) && j_open() && pass==uc.passes){
+                 uint32_t n=uc_fit(j_len-at);
+                 memcpy(payload,j_text+at,n);
+@@ -1389,5 +1416,5 @@
+             }
+             if(pass!=uc.passes)continue;
+-            if(at!=j_len || !j_open() || uc_now()>=end)break;
++            if(at!=j_len || !j_open() || !j_time_left(end))break;
+             memcpy(payload,"END ",4);
+             uc_hex(payload+4,uc.src.sent,16);
+@@ -1397,5 +1424,5 @@
+             uc.marked=1;
+             if(!uc_send('E',uc.src.sent,27) || !uc_sent(end))break;
+-            while(uc_now()<end && j_open() && uc.confirm<2 && pass==uc.passes){
++            while(j_time_left(end) && j_open() && uc.confirm<2 && pass==uc.passes){
+                 (void)uc_round();
+                 uc_wait(50);
+@@ -1416,4 +1443,6 @@
+     if(!__atomic_load_n(&j_ready,__ATOMIC_ACQUIRE))return;
+     if(__atomic_exchange_n(&j_publish,1,__ATOMIC_ACQ_REL))return;
++    if(kind==2)j_panic_at=uc_now();
++    __atomic_store_n(&j_wait_host,0u,__ATOMIC_RELEASE);
+     const char *prefix=kind==2?"PANIC ":"STOP ";
+     uint32_t n=0;
+@@ -1428,5 +1457,5 @@
+     j_publish_end(kind,text);
+     if(!__atomic_load_n(&j_ready,__ATOMIC_ACQUIRE))return;
+-    const uint64_t until=uc_now()+2000;
++    const uint64_t until=uc_now()+(kind==2?19950000ull:2000ull);
+     do {
+         if(j_claim()){
+@@ -1436,5 +1465,6 @@
+             return;
+         }
+-    }while(uc_now()<until);
++        if(!__atomic_load_n(&j_ready,__ATOMIC_ACQUIRE))return;
++    }while(uc_now()<until && (kind!=2 || d02_guard_level()!=0));
+ }
+ int d02_usb_panic_ready(void);
+@@ -1457,4 +1487,13 @@
+     uint32_t v=0;
+     return PE_parse_boot_argn(key,&v,sizeof(v)) && v;
++}
++/* D holds no storage locks here. Only the worker accesses the controller. */
++void d02_usb_before_ufs(void)
++{
++    if(!__atomic_load_n(&j_wait_host,__ATOMIC_ACQUIRE))return;
++    const uint64_t until=uc_now()+8000000ull;
++    while(__atomic_load_n(&j_wait_host,__ATOMIC_ACQUIRE) && d02_guard_level()!=0 &&
++          uc_now()+1000ull<=until)IOSleep(1);
++    __atomic_store_n(&j_wait_host,0u,__ATOMIC_RELEASE);
+ }
+ static void j_worker(void *arg,wait_result_t result)
+@@ -1474,4 +1513,5 @@
+     }
+     if(bad){
++        __atomic_store_n(&j_wait_host,0u,__ATOMIC_RELEASE);
+         uc.state=UC_FAIL;
+         printf("J USB OFF %s\n",bad);
+@@ -1494,4 +1534,6 @@
+         (void)uc_follow(false);
+         bool busy=uc_round();
++        if(j_open() || uc.errors>UC_ERRORS || uc.refused)
++            __atomic_store_n(&j_wait_host,0u,__ATOMIC_RELEASE);
+         uc.in_op=0;
+         if(uc.errors>UC_ERRORS || uc.refused){
+@@ -1520,4 +1562,5 @@
+     if(__atomic_exchange_n(&j_started,1,__ATOMIC_ACQ_REL))return;
+     j_early=early;
++    if(early)__atomic_store_n(&j_wait_host,1u,__ATOMIC_RELEASE);
+     uc.level=3;
+     (void)PE_parse_boot_argn("muyu-id",&uc.id,sizeof(uc.id));
+@@ -1526,4 +1569,5 @@
+     uc.state=UC_LOOK;
+     if(kernel_thread_start(j_worker,NULL,&thread)!=KERN_SUCCESS){
++        __atomic_store_n(&j_wait_host,0u,__ATOMIC_RELEASE);
+         uc.state=UC_FAIL;printf("J USB OFF worker\n");return;
+     }
+diff --git a/package/D02Root.cpp b/package/D02Root.cpp
+--- a/package/D02Root.cpp
++++ b/package/D02Root.cpp
+@@ -302,5 +302,7 @@
+ }
+ 
++extern "C" void d02_usb_before_ufs(void);
+ extern "C" bool d02_publish(IOService *p){
++    d02_usb_before_ufs();
+     if(disk.armed || !disk.setup())return false;
+     IOLog("D02 COW R2 usable=393216 guards=8\n");

@@ -765,7 +765,7 @@ diff --git a/package/D02Board.h b/package/D02Board.h
 new file mode 100644
 --- /dev/null
 +++ b/package/D02Board.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,79 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include <IOKit/IOBufferMemoryDescriptor.h>
@@ -802,26 +802,44 @@ new file mode 100644
 +        return (t/h)*1000000+(t%h)*1000000/h;
 +    }
 +    void delay(){IODelay(10);}
-+    void put(U off,U val){fence();hc[off/4]=val;fence();}
++    void put(U off,U val){fence();portStore(hc+off/4,val);fence();}
 +    bool map(D02Port &p){
 +        hc=mmio(0x01d84000ULL,0x3000);
 +        smmu=mmio(0x15000000ULL,0xd0000);
-+        if(!hc || !smmu)return false;
++        if(!hc || !smmu){IOLog("D02 port FAIL map hc=%u smmu=%u\n",unsigned(!!hc),unsigned(!!smmu));return false;}
 +        dma=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 +          IOOptionBits(kIODirectionInOut)|IOOptionBits(kIOMemoryPhysicallyContiguous)|IOOptionBits(kIOMemoryMapperNone),12288,4096);
-+        if(!dma || dma->prepare()!=kIOReturnSuccess)return false;
++        if(!dma){IOLog("D02 port FAIL dma alloc=0\n");return false;}
++        const auto rc=dma->prepare();
++        if(rc!=kIOReturnSuccess){IOLog("D02 port FAIL dma prepare=%x\n",U(rc));return false;}
 +        IOByteCount count=0;
 +        auto *v=static_cast<U*>(dma->getBytesNoCopy());
 +        Q pa=dma->getPhysicalSegment(0,&count,kIOMemoryMapperNone);
-+        if(!v || !pa || (pa&4095) || ((uintptr_t)v&4095) || count<12288)return false;
++        if(!v || !pa || (pa&4095) || ((uintptr_t)v&4095) || count<12288){
++            IOLog("D02 port FAIL dma va=%u pa=%u unaligned=%u short=%u\n",
++                  U(!!v),U(!!pa),U(((uintptr_t)v|pa)&4095),U(count<12288));return false;
++        }
 +        p={hc,v,pa,publish,acquire,now};
 +        return true;
 +    }
 +    bool route(Q pa){
-+        auto read=[this](unsigned off){return smmu[off/4];};
-+        auto write=[this](unsigned off,U val){smmu[off/4]=val;fence();};
++        U off=0,value=0,firstOff=0,firstValue=0,attempt=0;
++        auto read=[&](unsigned reg){
++            if(reg==0x20 && ++attempt==2){firstOff=off;firstValue=value;}
++            off=reg;value=portLoad(smmu+reg/4);return value;
++        };
++        auto write=[this](unsigned reg,U val){portStore(smmu+reg/4,val);fence();};
++        IOLog("D02 port smmu-plan\n");
 +        const auto plan=planUfsSmmu(0x60,pa,12288,read,true);
-+        return !plan.error && !configureUfsSmmu(plan,0x60,read,write);
++        if(plan.error){
++            IOLog("D02 port FAIL smmu-plan %s first-last[%x]=%08x last[%x]=%08x\n",
++                  plan.error,attempt>1?firstOff:off,attempt>1?firstValue:value,off,value);
++            return false;
++        }
++        IOLog("D02 port smmu-config\n");
++        const char *err=configureUfsSmmu(plan,0x60,read,write);
++        if(err){IOLog("D02 port FAIL smmu-config %s last[%x]=%08x\n",err,off,value);return false;}
++        return true;
 +    }
 +};
 +// Like 7205, retain both mappings and the DMA allocation until reboot, even on failure.
@@ -831,21 +849,41 @@ diff --git a/package/D02Port.h b/package/D02Port.h
 new file mode 100644
 --- /dev/null
 +++ b/package/D02Port.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,68 @@
 +// SPDX-License-Identifier: MIT
 +#pragma once
 +#include "D02Read.h"
 +namespace d02 {
++// F28: MMIO must not use writeback, an index, or an immediate displacement.
++static inline U portLoad(volatile U *a){
++    U v;
++    __asm__ volatile("ldr %w0,[%1]" : "=&r"(v) : "r"(a) : "memory");
++    return v;
++}
++static inline void portStore(volatile U *a,U v){
++    __asm__ volatile("str %w0,[%1]" :: "r"(v),"r"(a) : "memory");
++}
 +// Bring up only the 7205 storage stream. No device command is issued here.
 +template<class HW>
 +static bool startPort(HW &hw,D02Port &p,const B *config){
-+    if(!config || memcmp(config,"D02RO105",8))return false;
++    auto step=[](const char *s){IOLog("D02 port %s\n",s);};
++    auto fail=[](const char *s,int rc){IOLog("D02 port FAIL %s rc=%d\n",s,rc);return false;};
++    step("config");
++    if(!config || memcmp(config,"D02RO105",8))return fail("config",-1);
++    step("windows");
 +    D02Range windows[9];
 +    static_assert(sizeof(windows)==144,"window ABI");
 +    memcpy(windows,config+272,sizeof(windows));
-+    for(unsigned j=0;j<4;j++)if(windows[j].bytes!=lengths[j])return false;
-+    if(!hw.map(p))return false;
-+    auto r=[&](U offset){return p.hc[offset/4];};
++    for(unsigned j=0;j<4;j++)if(windows[j].bytes!=lengths[j]){
++        IOLog("D02 port FAIL windows index=%u size-match=0\n",j);return false;
++    }
++    step("map");
++    if(!hw.map(p))return fail("map",-1);
++    U lastOff=0,last=0;
++    auto r=[&](U off){lastOff=off;last=portLoad(p.hc+off/4);return last;};
++    auto bad=[&](const char *s){
++        IOLog("D02 port FAIL %s hc[%x]=%08x\n",s,lastOff,last);return false;
++    };
 +    auto wait=[&](U off,U mask,U val){
 +        Q start=p.now_us();
 +        for(U i=0;i<10000;i++){
@@ -855,17 +893,29 @@ new file mode 100644
 +        }
 +        return false;
 +    };
-+    if(!(r(0x34)&1) || (r(0x30)&15)!=15 || r(0x58) || r(0x78) || (r(0x20)&0x71880U))return false;
-+    if(!(r(0)&(1U<<24)) && p.iova>0x100000000ULL-12288)return false;
++    step("idle");
++    if(!(r(0x34)&1) || (r(0x30)&15)!=15 || r(0x58) || r(0x78) || (r(0x20)&0x71880U))return bad("idle");
++    step("address-width");
++    if(!(r(0)&(1U<<24)) && p.iova>0x100000000ULL-12288)return bad("address-width");
++    step("dma-publish");
 +    memset(p.dma,0,12288);
 +    p.publish(p.dma,12288);
-+    hw.put(0x24,0);hw.put(0x60,0);
-+    if(!wait(0x60,1,0) || r(0x58) || r(0x78) || !hw.route(p.iova))return false;
-+    hw.put(0x50,U(p.iova));hw.put(0x54,U(p.iova>>32));
-+    if(r(0x50)!=U(p.iova) || r(0x54)!=U(p.iova>>32) || (r(0x20)&0x71880U))return false;
-+    hw.put(0x20,r(0x20));hw.put(0x60,1);
-+    if(!wait(0x60,1,1) || !wait(0x30,3,3))return false;
-+    return d02_ufs_bind(&p,windows,9,word(config+264))==0;
++    step("disable-irq");hw.put(0x24,0);
++    step("stop");hw.put(0x60,0);
++    step("wait-stop");if(!wait(0x60,1,0))return bad("wait-stop");
++    step("drain");if(r(0x58) || r(0x78))return bad("drain");
++    step("route");if(!hw.route(p.iova))return fail("route",-1);
++    step("base-low");hw.put(0x50,U(p.iova));
++    step("base-high");hw.put(0x54,U(p.iova>>32));
++    step("readback");
++    if(r(0x50)!=U(p.iova) || r(0x54)!=U(p.iova>>32) || (r(0x20)&0x71880U))return bad("readback");
++    step("ack");hw.put(0x20,r(0x20));
++    step("start");hw.put(0x60,1);
++    step("wait-start");if(!wait(0x60,1,1))return bad("wait-start");
++    step("wait-ready");if(!wait(0x30,3,3))return bad("wait-ready");
++    step("bind");
++    int rc=d02_ufs_bind(&p,windows,9,word(config+264));
++    return rc==0 || fail("bind",rc);
 +}
 +}
 diff --git a/package/D02Smmu.h b/package/D02Smmu.h
